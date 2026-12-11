@@ -21,6 +21,10 @@ use super::error::{LatticeError, RangeError, ReduceError};
 use super::gso::Gso;
 use super::int::{Int, IntMatrix, det, hnf_form};
 
+mod solve;
+
+pub use solve::{CoordinateMap, unimodular_inverse};
+
 /// An integral generator matrix: one lattice basis vector per row, in ambient
 /// `Z^m` coordinates.
 ///
@@ -101,6 +105,131 @@ impl<T: Int> Basis<T> {
             _ => unreachable!("mirrored inner products are symmetric"),
         })
     }
+
+    /// Prepares a reusable exact coordinate map for these rows.
+    ///
+    /// The map solves `c · B == point` over the rationals by Gauss–Jordan
+    /// elimination on `B` itself — no Gram matrix, no determinant, and no
+    /// adjugate, so the covolume is never squared — and every later query
+    /// reuses the prepared state. Rectangular full-row-rank bases are
+    /// supported.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::Singular`] when the rows are rank deficient, so no
+    /// coordinate representation exists; [`LatticeError::Range`] when
+    /// elimination exceeds the element width.
+    pub fn coordinate_map(&self) -> Result<CoordinateMap<T>, LatticeError> {
+        CoordinateMap::prepare(self)
+    }
+
+    /// The coordinates of `point` in these rows, preparing the solve afresh
+    /// for each call.
+    ///
+    /// Returns `Ok(None)` when `point` is not a lattice point: its rational
+    /// coordinates are not integral, or it lies outside the row span. Prefer
+    /// [`coordinate_map`](Basis::coordinate_map) when the same basis is
+    /// queried repeatedly.
+    ///
+    /// # Errors
+    ///
+    /// As [`coordinate_map`](Basis::coordinate_map) and
+    /// [`CoordinateMap::coordinates`].
+    pub fn coordinates(&self, point: &[T]) -> Result<Option<Vec<T>>, LatticeError> {
+        self.coordinate_map()?.coordinates(point)
+    }
+
+    /// Whether `point` is a lattice point of these rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`coordinates`](Basis::coordinates).
+    pub fn contains(&self, point: &[T]) -> Result<bool, LatticeError> {
+        Ok(self.coordinates(point)?.is_some())
+    }
+}
+
+/// A basis whose actual vectors are the numerator rows divided by
+/// `sqrt(denominator_sq)`.
+///
+/// Some classical lattices have small-integer generators that are not
+/// integral vectors: the Barnes–Wall and Leech generators have integer
+/// entries but live over `sqrt(4)` and `sqrt(8)`, and the `E_8` simple roots
+/// have half-integer coordinates. A [`ScaledBasis`] keeps the numerator
+/// integral — every inner product, coordinate, and solve stays exact — and
+/// carries the scale separately, so the Gram matrix is derived as the
+/// numerator inner products divided by the scale, exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaledBasis<T: Int> {
+    numerator: Basis<T>,
+    denominator_sq: T,
+}
+
+impl<T: Int> ScaledBasis<T> {
+    /// Wraps a numerator basis and its positive squared denominator.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::InvalidScale`] if `denominator_sq` is not positive: a
+    /// non-positive scale has no real square root, so it describes no
+    /// lattice.
+    pub fn new(numerator: Basis<T>, denominator_sq: T) -> Result<Self, LatticeError> {
+        if denominator_sq.is_zero() || denominator_sq.is_negative() {
+            return Err(LatticeError::InvalidScale);
+        }
+        Ok(Self {
+            numerator,
+            denominator_sq,
+        })
+    }
+
+    /// The numerator basis: the actual basis vectors are its rows divided by
+    /// `sqrt(denominator_sq)`.
+    #[must_use]
+    pub const fn numerator(&self) -> &Basis<T> {
+        &self.numerator
+    }
+
+    /// The squared denominator of the scale.
+    #[must_use]
+    pub const fn denominator_sq(&self) -> T {
+        self.denominator_sq
+    }
+
+    /// The Gram matrix of the scaled lattice: the numerator inner products
+    /// divided by `denominator_sq`, with no remainder allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::InvalidScale`] if some numerator inner product is not
+    /// divisible by `denominator_sq`, meaning the scaled presentation does
+    /// not describe an integral lattice; [`LatticeError::Range`] when the
+    /// checked inner products exceed `i128` or the scaled result exceeds `T`.
+    pub fn gram(&self) -> Result<Gram<T>, LatticeError> {
+        let dim = self.numerator.count();
+        let rows = self.numerator.as_matrix();
+        let mut product = IntMatrix::zeros(dim, dim)?;
+        for i in 0..dim {
+            for j in 0..=i {
+                let mut inner = 0i128;
+                for column in 0..self.numerator.ambient_dim() {
+                    inner = inner.try_add(
+                        rows.get(i, column)
+                            .widen()
+                            .try_mul(rows.get(j, column).widen())?,
+                    )?;
+                }
+                let scaled = match inner.try_div_exact(self.denominator_sq.widen()) {
+                    Ok(value) => T::narrow(value)?,
+                    Err(RangeError::InexactDivision) => return Err(LatticeError::InvalidScale),
+                    Err(error) => return Err(error.into()),
+                };
+                product.set(i, j, scaled);
+                product.set(j, i, scaled);
+            }
+        }
+        Gram::new(product)
+    }
 }
 
 /// A Gram matrix: the symmetric integer matrix of pairwise inner products of a
@@ -127,7 +256,7 @@ impl<T: Int> Gram<T> {
     /// # Errors
     ///
     /// [`LatticeError::Range`] with [`RangeError::Shape`] if the matrix is not
-    /// square, and [`LatticeError::Degenerate`] if it is not symmetric.
+    /// square, and [`LatticeError::NotSymmetric`] if it is not symmetric.
     pub fn new(m: IntMatrix<T>) -> Result<Self, LatticeError> {
         if !m.is_square() {
             return Err(RangeError::Shape {
@@ -139,7 +268,7 @@ impl<T: Int> Gram<T> {
         for i in 0..m.rows() {
             for j in 0..i {
                 if m.get(i, j) != m.get(j, i) {
-                    return Err(LatticeError::Degenerate);
+                    return Err(LatticeError::NotSymmetric);
                 }
             }
         }
@@ -186,7 +315,9 @@ impl<T: Int> Gram<T> {
     ///
     /// # Errors
     ///
-    /// [`RangeError::Overflow`] if an intermediate exceeds the element width.
+    /// As [`crate::int::det`]: an unrepresentable answer, or an overflowing
+    /// elimination whose answer cannot be certified within the bounded modular
+    /// reconstruction budget.
     pub fn det(&self) -> Result<T, RangeError> {
         det(&self.m)
     }
@@ -315,14 +446,14 @@ impl<T: Int> Gram<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Basis, Gram};
+    use super::{Basis, Gram, ScaledBasis};
     use crate::error::LatticeError;
     use crate::int::IntMatrix;
 
     #[test]
     fn a_non_symmetric_matrix_is_not_a_gram_matrix() {
         let m = IntMatrix::<i64>::from_rows(2, 2, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(Gram::new(m), Err(LatticeError::Degenerate));
+        assert_eq!(Gram::new(m), Err(LatticeError::NotSymmetric));
     }
 
     #[test]
@@ -383,5 +514,29 @@ mod tests {
         // Indefinite: determinant is negative.
         let bad = Gram::<i64>::from_rows(2, &[1, 2, 2, 1]).unwrap();
         assert!(!bad.is_positive_definite().unwrap());
+    }
+
+    #[test]
+    fn scaled_bases_divide_the_numerator_gram_exactly() {
+        let numerator = Basis::<i64>::from_rows(1, 1, &[4]).unwrap();
+        let scaled = ScaledBasis::new(numerator, 4).unwrap();
+        assert_eq!(scaled.denominator_sq(), 4);
+        assert_eq!(scaled.gram().unwrap(), Gram::from_rows(1, &[4]).unwrap());
+        // A scale that does not divide is rejected, not rounded.
+        let inexact = ScaledBasis::new(Basis::<i64>::from_rows(1, 1, &[1]).unwrap(), 2).unwrap();
+        assert_eq!(inexact.gram(), Err(LatticeError::InvalidScale));
+    }
+
+    #[test]
+    fn scaled_bases_reject_a_non_positive_scale() {
+        let numerator = Basis::<i64>::from_rows(1, 1, &[1]).unwrap();
+        assert_eq!(
+            ScaledBasis::new(numerator.clone(), 0),
+            Err(LatticeError::InvalidScale)
+        );
+        assert_eq!(
+            ScaledBasis::new(numerator, -1),
+            Err(LatticeError::InvalidScale)
+        );
     }
 }

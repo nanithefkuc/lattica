@@ -34,7 +34,7 @@ dependency:
 
 ```toml
 [dependencies]
-lattica = { version = "1.0.0" }
+lattica = { version = "1.1.0" }
 ```
 
 Set `default-features = false` to use portable kernels without the SIMD
@@ -66,11 +66,11 @@ budget and reports exhaustion instead of treating a partial search as complete.
 | Surface | Contract |
 | --- | --- |
 | `Int`, `int::IntMatrix` | Checked integer arithmetic and matrix operations, including HNF, SNF, and determinant. |
-| `Gram`, `Basis` | Gram matrices and integral generator bases, with rank and metric queries. |
+| `basis::{Gram, Basis, ScaledBasis, CoordinateMap}` | Integral and scaled presentations, exact coordinates and membership, and reusable coordinate maps. |
 | `gso`, `reduce` | Fraction-free orthogonalization and exact basis reduction. |
-| `named` | `Z^n`, `A_n`, `D_n`, `E_8`, `BW_16`, and `Λ_24`, including published generator numerators. |
-| `Nested` | Inclusion checks, quotient index, and coset representatives for nested lattice pairs. |
-| `construct` | Construction A/D generators from supplied code-generator matrices. |
+| `named` | Classical lattices, scaled ambient presentations, and an exact bridge between the E8 bases. |
+| `Nested` | Inclusion checks, canonical quotient reduction, inverse indexing, and coset representatives. |
+| `construct` | Construction A/B/D generators from supplied code-generator matrices. |
 | `Zq` | Modular reduction, centered representatives, and lifting residues to integers. |
 | `shortvec`, `relevant` | Exact structural enumeration with explicit work budgets. |
 
@@ -80,10 +80,12 @@ integral. Reduction uses an exact rational `Delta`, not a floating-point
 approximation. A reduced basis is not unique: its unimodular transform and
 reduced-basis predicate provide the certificate.
 
-Integer operations return a range error when the chosen width cannot hold an
-intermediate result. There is no wrapping, arbitrary-precision fallback, or
-floating-point approximation of an integral answer. Shape and range errors
-leave mutable outputs unchanged.
+Integer operations report a range error when stored values or checked
+transients exceed their fixed-width budgets. Fraction-free updates use `i64`
+transients for `i32` and `i128` transients for `i64`; `i128` has no wider
+fallback. There is no wrapping, arbitrary precision, or floating-point
+approximation of an integral answer. Shape and range errors leave mutable
+outputs unchanged; enumeration callbacks can precede a later error.
 
 ## Real-vector transforms
 
@@ -136,16 +138,17 @@ reproduction details.
 
 ## Building
 
-From the repository, use `just` for build and verification commands:
+From the repository, use `just` for verification; `just --list` shows every
+recipe:
 
 ```sh
-just build       # release build with all features
-just features    # no-default, default, and all-feature tests
-just test
-just test-tiers   # requested backend sweep
-just doc
-just validate    # complete gate, including coverage
+just test          # host backend
+just test tiers    # every swept backend tier
+just validate      # complete gate, including coverage
+just validate doc  # one check: lint, doc, deps, features, msrv, ...
 ```
+
+Contributor rules live in [AGENTS.md](AGENTS.md).
 
 ## License
 

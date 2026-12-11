@@ -17,9 +17,16 @@
 //!
 //! Fraction-free elimination and Hermite reduction grow intermediates roughly
 //! with the subdeterminants of the input, so entry magnitude — not dimension
-//! alone — decides whether a problem fits. Nothing here silently promotes to a
-//! wider type or falls back to floating point; an overflow is a
-//! [`RangeError::Overflow`] naming the width it exceeded.
+//! alone — decides whether a problem fits. Stored elements keep their declared
+//! width; there is no arbitrary-precision or floating-point fallback. An
+//! overflow is a [`RangeError::Overflow`] naming the width it exceeded.
+//!
+//! The fraction-free updates carry a private width companion: in an update
+//! `(a * b - c * d) / den` the pre-division operands `a * b` and `c * d` are
+//! products of minors and can exceed the stored width even when the quotient —
+//! itself a minor — fits, so the products are evaluated one width step above
+//! the coordinate type: `i64` for `i32`, `i128` for `i64`. `i128` has no
+//! wider transient; its checked arithmetic is the whole budget.
 
 pub(crate) mod det;
 mod hnf;
@@ -27,7 +34,7 @@ mod matrix;
 mod snf;
 
 pub use det::{adjugate, det};
-pub use hnf::{Hnf, hnf, hnf_form, hnf_mod_det};
+pub use hnf::{Hnf, hnf, hnf_form, hnf_mod_det, hnf_mod_exponent};
 pub use matrix::{IntMatrix, MAX_DIM};
 pub use snf::invariant_factors;
 
@@ -276,6 +283,116 @@ macro_rules! impl_int {
 
 impl_int!(i32, i64, i128);
 
+/// Fraction-free update `(a * b - c * d) / den`: the one arithmetic shape
+/// every fraction-free elimination in this module reduces to.
+///
+/// The division is required to be exact — by Sylvester's identity the
+/// quotient is itself a minor of the input — so a nonzero remainder is
+/// [`RangeError::InexactDivision`], which names a broken invariant rather
+/// than bad input. The quotient is narrowed back to `T`; a quotient that does
+/// not fit reports [`RangeError::Overflow`] at `T`'s width.
+///
+/// The products are evaluated at a transient width chosen by `T`: `i64` for
+/// `i32`, `i128` for `i64` and `i128`. The pre-division operands are products
+/// of minors, so they can exceed the stored width even when the quotient
+/// fits; a transient failure reports the transient width. `i128` has no wider
+/// transient, so for it the checked `i128` arithmetic is the whole budget and
+/// reports `Overflow` at 128 bits. A zero divisor reports
+/// [`RangeError::Overflow`] with [`Op::Div`] at the transient width, and a
+/// `MIN / -1` quotient fails the same way through the checked division.
+#[inline]
+pub(crate) fn ff_update<T: Int>(a: T, b: T, c: T, d: T, den: T) -> Result<T, RangeError> {
+    let transient_bits = if T::WIDTH_BITS == 32 { 64 } else { 128 };
+    ff_update_at_width(a, b, c, d, den, transient_bits)
+}
+
+/// The body of [`ff_update`] at an explicit transient width.
+fn ff_update_at_width<T: Int>(
+    a: T,
+    b: T,
+    c: T,
+    d: T,
+    den: T,
+    transient_bits: u32,
+) -> Result<T, RangeError> {
+    let (a, b, c, d, den) = (a.widen(), b.widen(), c.widen(), d.widen(), den.widen());
+
+    // The products and their difference are formed exactly in `i128` and each
+    // step verified to fit the transient; that verification is exactly what
+    // checked arithmetic at the transient width would decide.
+    let product = transient_mul(a, b, transient_bits)?;
+    let other = transient_mul(c, d, transient_bits)?;
+    let numerator = transient_sub(product, other, transient_bits)?;
+
+    // A zero divisor is an explicit overflow, never a panic or an inexact
+    // division.
+    if den.is_zero() {
+        return Err(RangeError::Overflow {
+            op: Op::Div,
+            width_bits: transient_bits,
+        });
+    }
+    let remainder = numerator.checked_rem(den).ok_or(RangeError::Overflow {
+        op: Op::Div,
+        width_bits: transient_bits,
+    })?;
+    if remainder != 0 {
+        return Err(RangeError::InexactDivision);
+    }
+    // `checked_div` catches `MIN / -1` for the `i128` transient; the range
+    // check catches the same failure for the `i64` transient, where the
+    // quotient `2^63` fits `i128` but not `i64`.
+    let quotient = numerator.checked_div(den).ok_or(RangeError::Overflow {
+        op: Op::Div,
+        width_bits: 128,
+    })?;
+    if !fits_transient(quotient, transient_bits) {
+        return Err(RangeError::Overflow {
+            op: Op::Div,
+            width_bits: transient_bits,
+        });
+    }
+    T::narrow(quotient)
+}
+
+/// `true` when a widened value fits the transient width chosen for `T`.
+fn fits_transient(value: i128, transient_bits: u32) -> bool {
+    match transient_bits {
+        64 => value >= i128::from(i64::MIN) && value <= i128::from(i64::MAX),
+        _ => true,
+    }
+}
+
+/// Checked product of two widened values, verified to fit the transient.
+fn transient_mul(a: i128, b: i128, transient_bits: u32) -> Result<i128, RangeError> {
+    let product = a.checked_mul(b).ok_or(RangeError::Overflow {
+        op: Op::Mul,
+        width_bits: 128,
+    })?;
+    if !fits_transient(product, transient_bits) {
+        return Err(RangeError::Overflow {
+            op: Op::Mul,
+            width_bits: transient_bits,
+        });
+    }
+    Ok(product)
+}
+
+/// Checked difference of two widened values, verified to fit the transient.
+fn transient_sub(a: i128, b: i128, transient_bits: u32) -> Result<i128, RangeError> {
+    let difference = a.checked_sub(b).ok_or(RangeError::Overflow {
+        op: Op::Sub,
+        width_bits: 128,
+    })?;
+    if !fits_transient(difference, transient_bits) {
+        return Err(RangeError::Overflow {
+            op: Op::Sub,
+            width_bits: transient_bits,
+        });
+    }
+    Ok(difference)
+}
+
 /// Greatest common divisor, always non-negative.
 ///
 /// `gcd(0, 0)` is `0`.
@@ -424,7 +541,7 @@ mod tests {
     // The oracle here is `f64::floor` on values far below 2^53, where the
     // conversion is exact in both directions.
     #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
-    use super::{Int, gcd, lcm, xgcd};
+    use super::{Int, ff_update, gcd, lcm, xgcd};
     use crate::error::{Op, RangeError};
 
     #[test]
@@ -517,5 +634,98 @@ mod tests {
             }
         }
         assert_eq!(lcm(7i64, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn fraction_free_update_matches_the_defining_identity() {
+        // Oracle: direct i128 arithmetic over a small signed range.
+        for a in -6i64..=6 {
+            for b in -6..=6 {
+                for c in -6..=6 {
+                    for d in -6..=6 {
+                        for den in [-3i64, -2, -1, 1, 2, 3] {
+                            let numerator =
+                                i128::from(a) * i128::from(b) - i128::from(c) * i128::from(d);
+                            if numerator % i128::from(den) != 0 {
+                                assert_eq!(
+                                    ff_update(a, b, c, d, den),
+                                    Err(RangeError::InexactDivision),
+                                    "({a} * {b} - {c} * {d}) / {den}"
+                                );
+                            } else {
+                                let expected = i64::try_from(numerator / i128::from(den)).unwrap();
+                                assert_eq!(ff_update(a, b, c, d, den), Ok(expected));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fraction_free_update_widens_per_coordinate_type() {
+        // i32: the pre-division product 2^32 exceeds the element width while
+        // the quotient 1 fits; the transient is i64.
+        let p = 1i32 << 16;
+        assert_eq!(ff_update(p, p, p - 1, p + 1, 1), Ok(1));
+        // i64: the pre-division product 2^64 exceeds the element width; the
+        // transient is i128.
+        let p = 1i64 << 32;
+        assert_eq!(ff_update(p, p, p - 1, p + 1, 1), Ok(1));
+        // i128: no wider transient exists, so the product 2^128 is reported.
+        let p = 1i128 << 64;
+        assert_eq!(
+            ff_update(p, p, p - 1, p + 1, 1),
+            Err(RangeError::Overflow {
+                op: Op::Mul,
+                width_bits: 128
+            })
+        );
+    }
+
+    #[test]
+    fn fraction_free_update_cancellation_and_divisor_edges() {
+        // Exact cancellation: a * b == c * d, so the quotient is zero.
+        assert_eq!(ff_update(4i64, 5, 10, 2, 3), Ok(0));
+        // A quotient past the element width narrows with an error at T's width.
+        assert_eq!(
+            ff_update(1i32 << 20, 1i32 << 20, 0, 0, 1),
+            Err(RangeError::Overflow {
+                op: Op::Mul,
+                width_bits: 32
+            })
+        );
+        // Zero divisor: overflow at the transient width.
+        assert_eq!(
+            ff_update(1i32, 1, 0, 0, 0),
+            Err(RangeError::Overflow {
+                op: Op::Div,
+                width_bits: 64
+            })
+        );
+        assert_eq!(
+            ff_update(1i64, 1, 0, 0, 0),
+            Err(RangeError::Overflow {
+                op: Op::Div,
+                width_bits: 128
+            })
+        );
+        // The i128 quotient fits the companion but not the final i64 element.
+        assert_eq!(
+            ff_update(1i64, i64::MIN, 0, 0, -1),
+            Err(RangeError::Overflow {
+                op: Op::Mul,
+                width_bits: 64
+            })
+        );
+        // i128::MIN / -1: the checked i128 division reports 128 bits.
+        assert_eq!(
+            ff_update(1i128, i128::MIN, 0, 0, -1),
+            Err(RangeError::Overflow {
+                op: Op::Div,
+                width_bits: 128
+            })
+        );
     }
 }

@@ -456,14 +456,14 @@ impl<T: Int> IntMatrix<T> {
         Ok(out)
     }
 
-    /// The exact determinant, by fraction-free elimination.
+    /// The exact determinant, with certified modular recovery on overflow.
     ///
     /// See [`det`](super::det) for the algorithm and its error conditions.
     ///
     /// # Errors
     ///
-    /// [`RangeError::Shape`] if the matrix is not square, and
-    /// [`RangeError::Overflow`] if an intermediate exceeds the element width.
+    /// As [`det`](super::det): shape errors, unrepresentable answers, or
+    /// intermediates whose bounds cannot be certified within the fixed budget.
     pub fn det(&self) -> Result<T, RangeError> {
         super::det(self)
     }
