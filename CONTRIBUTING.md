@@ -14,10 +14,11 @@ commits; it changes only by merging `v1` through a pull request.
 open the pull request against `v1`.
 
 A release bumps the version in `Cargo.toml` and dates its `CHANGELOG.md`
-section on `v1`, then merges `v1` into `main`. When CI passes on that `main`
-commit, the publish workflow releases the new version to crates.io, tags it
-`vX.Y.Z`, and creates the GitHub release from the changelog section. A merge
-into `main` that does not bump the version publishes nothing.
+section on `v1`, then merges `v1` into `main`. After CI passes on that exact
+commit, create a `vX.Y.Z` tag and publish its GitHub release with notes from
+the changelog section. The `release: published` event triggers crates.io
+trusted publishing, gated by approval of the `release` environment.
+Manual retries use `workflow_dispatch` with the existing release tag.
 
 ## Pull requests and validation
 

@@ -47,9 +47,9 @@ All notable changes to this project are documented here. The format follows
   [#9](https://github.com/nanithefkuc/lattica/issues/9).
 - Repository tooling is a standalone `justfile` backed by `scripts/`;
   `crate.just` is gone and the package uses an explicit `include` list.
-  Development targets the `v1` line; merging a version bump into `main`
-  publishes it through crates.io trusted publishing, then tags and creates
-  the GitHub release. [#9](https://github.com/nanithefkuc/lattica/issues/9).
+  Development targets the `v1` line; releases tag a CI-verified commit on
+  `main`. Publishing its GitHub release triggers crates.io trusted
+  publishing. [#9](https://github.com/nanithefkuc/lattica/issues/9).
 
 ### Fixed
 
