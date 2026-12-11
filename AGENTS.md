@@ -1,185 +1,114 @@
-# Repository Guidelines
+# AGENTS.md — `lattica`
 
-Working rules for changing `lattica`. Item and module rustdoc owns API
-contracts, the crate-level page is `README.md` included from `src/lib.rs` so
-scope and usage are written once, `BENCHMARKS.md` owns public measurements,
-and `CHANGELOG.md` owns release changes and migration guidance.
+Crate-local operating guide for `lattica` (shared ecosystem rules live in root
+`AGENTS.md`, `RULES.md`, and `CONTRIBUTING.md`). User-facing scope, features,
+and examples live in `README.md`; this file does not repeat them.
 
-## Required workflow
+- **Public measurements:** `BENCHMARKS.md`
+- **Release notes and migration:** `CHANGELOG.md`
+- **Branch model & release flow:** `CONTRIBUTING.md` (branch → `v1` → `main`)
 
-Work from the crate root and use `just` for routine commands:
+---
 
-```sh
-just doctor            # required tools and toolchains
-just test [ARGS]       # focused tests on the host's selected backend
-just test-tiers        # requested backend sweep
-just features          # no-default, default, all-features
-just lint              # formatting and clippy at both feature ends
-just fmt               # format in place
-just doc               # rustdoc with warnings denied
-just msrv              # all features and targets on the minimum toolchain
-just cover             # merged per-tier coverage, 95% minimum
-just validate          # complete pull-request gate
-```
-
-Run a focused regression before the complete gate and `just validate` before
-submitting a change. Validation includes lint, dependencies, documentation,
-feature tests, backend tests, unsafe checks, and coverage; it does not include
-benchmarks or the separate MSRV check. Do not replace a supported recipe with
-a bare Cargo command. Fix the recipe when its behavior is insufficient.
-
-`justfile` is a shared, byte-identical command surface; do not edit the vendored
-copy. Crate-specific values and recipes belong in `crate.just`. Keep its
-`MSRV`, `TIERS`, `MIRI`, and `COV_IGNORE` consistent with the contracts below.
-The crate uses edition 2024 and MSRV Rust 1.89.
-
-## Scope and dependencies
+## Scope & Tooling Quick Start
 
 `lattica` owns point-lattice arithmetic: exact integer linear algebra,
-Gram-based reduction, nested cosets, structural enumeration, and real-vector
-transforms over its own layouts. It computes lattice facts, not nearest-point
-decisions. Quantization, target-centered decoding, code and graph generation,
-and lattice cryptography stay outside this crate. Construction A/D receives
-caller-supplied generator matrices; it does not generate the defining code.
+Gram-based reduction, nested cosets, code constructions over caller-supplied
+generators, structural enumeration, and real-vector transforms over its own
+layouts. Nearest-point decisions and quantization belong to `lattice-engine`;
+code generation, field arithmetic, and lattice cryptography are out of scope.
 
-Runtime dependencies are limited to exact-pinned `simdispatch` and `archmage`,
-both optional under the default `simd` feature. `criterion` is dev-only.
-Disabling default features removes dispatch dependencies, not `std`: this
-crate does not support `no_std`. Do not add another arithmetic domain or a
-runtime competitor dependency.
+Run all build, test, and benchmark commands on a remote compute node (`U1`);
+run `just --list` for the exact recipe surface:
 
-## Exact arithmetic and representation
+- `just doctor` — verify required tools and MSRV (`1.89`, edition 2024).
+- `just test [ARGS]` / `just test tiers` — host tests, or every tier in `v3 scalar`.
+- `just validate` / `just validate <check>` — full PR gate or one check (`lint`, `doc`, `deps`, `features`, `tiers`, `miri`, `coverage`, `msrv`, `cross`, `package`, `publish-dry`). `msrv` is not part of `all`.
+- `just bench <mode> [ARGS]` — Criterion, CSV, fplll, and perf modes (run under `etale-bench`, pinned to `ETALE_CORE`, per `B2`).
 
-- `Int` exposes checked operations returning `RangeError`, not unchecked
-  `Add`, `Sub`, or `Mul` operators. Preserve checked intermediate arithmetic;
-  a wrapped value can describe the wrong lattice while passing shape checks.
-- Integral answers remain exact. Reject values outside the fixed-width budget;
-  do not add arbitrary-precision fallback or silently downgrade to floating
-  point. Real generators and real-vector kernels do not relax this boundary.
-- A lattice vector is an integer coordinate vector. Metric quantities use the
-  Gram matrix, `c G cᵀ`, rather than assuming integral ambient coordinates.
-- Named generators may use published coefficients. Determinants, minimal
-  norms, and kissing numbers must be computed from the construction, not stored
-  as answers that make verification circular.
-- Reduction operates on the Gram matrix with an exact rational `Delta` and
-  fraction-free GSO. Preserve the same reduced-basis predicate used by
-  `reduce::is_reduced`; floating-point approximations must not decide it.
-- Validate shape, index, and arithmetic bounds before committing mutations.
-  A rejected mutable operation preserves its output and state; an overflow
-  discovered partway through a loop is not permission to leave partial writes.
-- Reusable preparation and mutable execution workspace are distinct contracts.
-  State what construction and application allocate. Prepared state must not
-  bypass one-shot validation or silently narrow its accepted inputs.
+Heavy logic lives in `scripts/`; constants (`MSRV`, `TIERS`, `COV_IGNORE`) live
+in `scripts/common.sh`. Normal `cargo` commands are fine for inner-loop work.
 
-## Modules and experimental APIs
+---
 
-Keep the module-named file style: `int.rs` beside `int/`, `kernel.rs` beside
-`kernel/`. Parent modules hold documentation, declarations, re-exports, and
-genuinely shared items; split implementations along a named responsibility.
-Extend an existing algorithm or family instead of adding a parallel engine
-for the same operation.
+## Closed Public Module Surface (`A1`, `A2`)
 
-`src/internals.rs` is the sole feature-gated, re-export-only facade.
-`internals = []` changes reachability, never implementation compilation or
-dependency activation, and carries no compatibility guarantee. Keep portable
-oracles, profiling counters, and experimental kernels behind that boundary.
-Benchmarks and integration targets that use it declare `required-features`;
-private unit tests do not require the facade.
+| Module | Holds |
+| --- | --- |
+| crate root | Re-exports `Basis`, `Gram`, `Int`, `Nested`, `Delta`, `Reduced`, `lll`, `Census`, `census`, `Zq`, and the error types |
+| `int` | Sealed `Int` (`i32`, `i64`, `i128`), `IntMatrix`, determinant, adjugate, HNF families, invariant factors, gcd helpers |
+| `basis` | `Basis`, `Gram`, `ScaledBasis`, `CoordinateMap`, `unimodular_inverse` |
+| `gso`, `reduce` | Fraction-free GSO; Gauss, LLL, deep LLL, `is_reduced` |
+| `named` | Classical lattices, published numerators, scaled presentations, E8 bridge |
+| `nested` | `Nested` pairs: index, Hermite form, reduction, indexing, representatives |
+| `construct` | Construction A/B/D generators |
+| `shortvec`, `relevant` | Exact enumeration, census, Voronoi-relevant vectors |
+| `kernel` | Dispatched real-vector transforms |
+| `zq` | Residue reduction and lifting |
+| `error` | `RangeError`, `LatticeError`, `ReduceError`, `EnumerationError`, `Op` |
+| `internals` | Feature-gated, re-export-only facade (`K5`); no compatibility promise |
 
-## Real-vector kernels and safety
+- Module-named parent files (`int.rs` beside `int/`); parents hold docs,
+  declarations, re-exports, and genuinely shared items.
+- Extend an existing algorithm family instead of adding a parallel engine.
+- Stable APIs expose no tier lists, thresholds, or kernel names (`A2`).
 
-`lattica` owns transform-buffer layouts. Preserve the documented coefficient
-order and the distinction between strided vector batches and plane-major
-structure-of-arrays batches. Layout conversion must not change arithmetic.
+---
 
-Dispatched results are bit-identical to the portable reference. Each output
-accumulates input rows in scalar order, using separate multiplication and
-addition. Do not introduce FMA, `mul_add`, reassociation, or a reordered
-reduction in `kernel`.
+## Error Classification (`A3`)
 
-`simdispatch` owns CPU detection, ordering, and the process-startup,
-downgrade-only `SIMD_BACKEND` request. Resolve once through
-`Selection::supports(LATTICA_TIERS)` and cache the result. Do not call the
-unrestricted `simdispatch::backend()`, add local detection, or add another
-override. Listed tiers must have an architecture-gated dispatch arm; tiers
-sharing an implementation may share an arm.
+`lattica` reports geometry through `Result` rather than panics, so a rejected
+call is observable without unwinding. Changing a row is a breaking change.
 
-Architecture entries use safe Archmage capability-token boundaries. Library
-code retains `#![forbid(unsafe_code)]`; do not weaken it to introduce raw
-intrinsics. Counting-allocator adapters in integration tests are outside that
-attribute, so the library prohibition is not a claim that the repository has
-no unsafe code. Changes to those adapters require narrow per-item allowances
-and local SINCE–THUS proofs of their allocator obligations.
+| Check | Class |
+| --- | --- |
+| Shape and length mismatches (matrices, slices, buffers, kernels) | `Result`: `RangeError::Shape` |
+| Dimension above `MAX_DIM` or family caps | `Result`: `RangeError::Dimension` |
+| Fixed-width overflow, including uncertifiable determinant recovery | `Result`: `RangeError::Overflow` |
+| Empty or below-minimum geometry | `Result`: `LatticeError::Degenerate` |
+| Modulus or base below two | `Result`: `LatticeError::BadModulus` |
+| Non-symmetric Gram, invalid `Delta`, invalid scale, singular input | `Result`: `NotSymmetric`, `InvalidDelta`, `InvalidScale`, `Singular` |
+| Failed inclusion | `Result`: `LatticeError::NotNested` |
+| Non-positive-definite form, node budget, negative radius | `Result`: `EnumerationError` |
+| Internal exact-division invariant | `RangeError::InexactDivision` (a bug, not bad input) |
 
-`TIERS` is `v3 scalar`. `V3GfniCrypto` shares the V3 dispatch arm and is
-covered by direct kernel tests; it stays out of the sweep so every swept tier
-resolves to a distinct arm on hosts without that tier, where a forced request
-is silently ignored. A requested tier may be unsupported, and a selected
-backend may still use the portable path for a particular geometry. Inspect the
-resolved backend and exercise the kernel directly before claiming ISA coverage.
-`MIRI` is empty: `just unsafe-check` reports a skip. `COV_IGNORE` is empty:
-every library line counts toward the coverage gate.
+Validation precedes mutation: a rejected mutable call leaves outputs and state
+unchanged. Enumeration is the documented exception — callbacks may already
+have run when a budget or range error returns.
 
-## Verification
+---
 
-Use the built-in Rust harness and deterministic input helpers already present
-in the relevant suite. Public contracts belong in integration tests; private
-state belongs in local unit tests. Test observable values, error variants,
-boundaries, and state preservation, not source text, forwarding, field copies,
-or exact diagnostic wording.
+## Domain Invariants
 
-An algorithm's expected answer must come from an independent oracle. Prefer an
-exact certificate, then bounded brute force or a published constant. Use a
-statistical check only with a fixed seed and a derived tolerance. LLL has no
-canonical output basis: verify unimodularity, the Gram congruence, and the
-reduced predicate rather than pinning one valid basis.
+- **Checked exact arithmetic:** `Int` has no operators. Fraction-free updates
+  evaluate products one width above `T` (`i32`→`i64`, `i64`→`i128`); `i128`
+  reports overflow. No wrapping, arbitrary precision, or float fallback.
+- **Arithmetic domain:** checked fixed-width integers of any declared width are
+  the existing exact domain. The independent fixed-width foundation crate is
+  pre-approved (`U5`) but enters only for a measured consumer need, exact-pinned.
+- **Coordinates, not ambient points:** metrics come from `c G cᵀ`; named
+  constructors compute determinants, minima, and kissing numbers, never store them.
+- **Reduction:** exact rational `Delta` and fraction-free GSO; the predicate
+  enforced equals `reduce::is_reduced`. Floats never decide it.
+- **Oracles:** expected values come from independent certificates, brute force,
+  or published constants; LLL is checked by certificate, never a pinned basis.
+- **Dependencies:** runtime deps are exact-pinned `simdispatch` and `archmage`,
+  both behind default `simd`. `std` is required in every configuration.
 
-Preserve frozen representation and ordering fixtures. A changed expected value
-requires evidence of a corrected oracle or an explicit contract change; do not
-regenerate expectations from the implementation under test.
+---
 
-For kernels, compare directly against portable references across lane, tail,
-batch, and geometry boundaries, including empty batches and scalar fallbacks.
-Then run the backend sweep for routing. Allocation promises require counting-
-allocator coverage: distinguish allocation-free transforms and warmed scratch
-from materializing operations that allocate their results.
+## Backends, Coverage & Benchmarks
 
-## Measurements and review
-
-Use an identified CPU through `FEC_GOLDEN_CORE` and the benchmark recipes:
-
-```sh
-FEC_GOLDEN_CORE=<cpu> just bench-save kernel
-FEC_GOLDEN_CORE=<cpu> just bench kernel
-FEC_GOLDEN_CORE=<cpu> just bench optimization
-FEC_GOLDEN_CORE=<cpu> just bench-fplll
-```
-
-`NAME` selects a benchmark target; the Criterion baseline is named `before`.
-The `kernel` target uses Criterion. `optimization` emits custom CSV and needs
-captured, interleaved before/after runs rather than Criterion baseline flags.
-The crate-specific `bench-fplll` recipe runs only the Rust comparison binary;
-it does not build or run the native comparison side. Build instructions and
-comparison contracts belong in `BENCHMARKS.md`, not this manual.
-
-A performance change requires independent correctness checks and paired
-measurements in one session, with an unchanged control and matched geometry.
-Keep input generation and reusable preparation outside timing; include result
-allocation when it belongs to the measured public call. Record the actual
-operation backend, affinity, toolchain, flags, warmup, and aggregation. Do not
-change a dispatch threshold from reasoning or cross-session numbers alone.
-
-Publish only public-operation and competitor measurements in `BENCHMARKS.md`.
-Add rows to existing tables, keep units in headers, and put reproduction details
-below them. Internal timings and experiment journals stay in ignored storage.
-Do not put measurements or result commentary in source comments or commit
-messages, or cite private planning material in public files.
-
-Write documentation in third person and present tense, with one point per
-paragraph. Public items need summary sentences and complete error, panic,
-layout, and ownership contracts. Update `CHANGELOG.md` for user-visible changes;
-breaking entries include migration guidance under `Unreleased`.
-
-Review exported-symbol changes across all callers. Migrate callers and remove
-obsolete aliases, wrappers, comments, and re-exports in the same change. Keep
-commit subjects near ten words, shaped `lattica: short verb phrase`.
+- **Dispatch:** resolve once through `Selection::supports(LATTICA_TIERS)` and
+  cache it; never call unrestricted `simdispatch::backend()` or add detection
+  (`X3`, `K2`). Dispatched output is bit-identical to the portable reference:
+  scalar row order, separate multiply and add, no FMA or reassociation (`K4`).
+- **Tiers:** `TIERS` is `v3 scalar`. `V3GfniCrypto` shares the V3 arm and is
+  covered by direct kernel tests; verify the resolved backend before claiming
+  ISA coverage (`K3`).
+- **Coverage (`U7`):** `COV_IGNORE` is empty; every library line counts.
+- **Unsafe:** library code forbids `unsafe`; only counting-allocator test
+  adapters carry per-item allowances with `SINCE–THUS` proofs.
+- **Benchmarks (`B1–B5`):** `kernel` (Criterion) and `optimization` (CSV) are
+  the targets; competitor harnesses live in `external/`, outside the package.
+  Allocation promises need counting-allocator tests (`A4`).
