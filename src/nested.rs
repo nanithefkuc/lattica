@@ -22,8 +22,8 @@
 //! test suite checks the correct one.
 
 use crate::basis::{Basis, Gram};
-use crate::error::{LatticeError, RangeError};
-use crate::int::{Int, IntMatrix, adjugate, hnf_form};
+use crate::error::{LatticeError, Op, RangeError};
+use crate::int::{Int, IntMatrix, hnf_form};
 
 /// A pair `Λ_s ⊆ Λ_c` of a lattice and a finite-index sublattice.
 ///
@@ -36,6 +36,7 @@ pub struct Nested<T: Int> {
     transform: IntMatrix<T>,
     index: T,
     radices: Vec<T>,
+    hermite: IntMatrix<T>,
 }
 
 impl<T: Int> Nested<T> {
@@ -45,7 +46,7 @@ impl<T: Int> Nested<T> {
     /// # Errors
     ///
     /// [`LatticeError::Range`] if `transform` is not square or disagrees with
-    /// the lattice dimension, and [`LatticeError::Degenerate`] if it is
+    /// the lattice dimension, and [`LatticeError::Singular`] if it is
     /// singular, which would make the sublattice lower-rank rather than
     /// finite-index.
     pub fn new(coding: Gram<T>, transform: IntMatrix<T>) -> Result<Self, LatticeError> {
@@ -73,7 +74,7 @@ impl<T: Int> Nested<T> {
             radices.push(radix);
         }
         if index.is_zero() {
-            return Err(LatticeError::Degenerate);
+            return Err(LatticeError::Singular);
         }
 
         Ok(Self {
@@ -81,22 +82,28 @@ impl<T: Int> Nested<T> {
             transform,
             index,
             radices,
+            hermite: form,
         })
     }
 
     /// Builds the pair from two ambient bases, **checking** that the second is
     /// a sublattice of the first.
     ///
-    /// Solves `B_s = T · B_c` as `T = (B_s B_cᵀ) · adj(G_c) / det(G_c)`, which
-    /// works for a non-square coding basis — `A_n` has one — and is exact.
+    /// Solves `B_s = T · B_c` row by row: every shaping generator is mapped to
+    /// its integral coordinates in the coding basis through the coding basis's
+    /// coordinate map, which works for a non-square coding basis — `A_n` has
+    /// one — and is exact. A generator outside the coding span has no integral
+    /// coordinates, and that is what rejects a non-nested pair. No Gram
+    /// determinant or adjugate is ever formed, so a pair whose covolume
+    /// overflows the element width is still built; the Gram matrix is computed
+    /// only for the final [`new`](Nested::new).
     ///
     /// # Errors
     ///
-    /// [`LatticeError::NotNested`] if the solution is not integral or does not
-    /// reconstruct the shaping basis, meaning some generator of the second
-    /// lattice is not in the first;
-    /// [`LatticeError::Degenerate`] for a rank-deficient coding basis; and
-    /// [`LatticeError::Range`] on a shape mismatch or an overflow.
+    /// [`LatticeError::NotNested`] if some shaping generator has no integral
+    /// coordinates in the coding basis, meaning it is not in the first
+    /// lattice; [`LatticeError::Degenerate`] for a rank-deficient coding
+    /// basis; and [`LatticeError::Range`] on a shape mismatch or an overflow.
     pub fn from_bases(coding: &Basis<T>, shaping: &Basis<T>) -> Result<Self, LatticeError> {
         if coding.ambient_dim() != shaping.ambient_dim() {
             return Err(RangeError::Shape {
@@ -105,33 +112,31 @@ impl<T: Int> Nested<T> {
             }
             .into());
         }
-        let gram = coding.gram()?;
-        let determinant = gram.det()?;
-        if determinant.is_zero() {
-            return Err(LatticeError::Degenerate);
+        if shaping.count() != coding.count() {
+            return Err(RangeError::Shape {
+                expected: coding.count(),
+                found: shaping.count(),
+            }
+            .into());
         }
-        let cofactors = adjugate(gram.as_matrix())?;
-        let cross = shaping.as_matrix().mul(&coding.as_matrix().transpose()?)?;
-        let scaled = cross.mul(&cofactors)?;
-
+        // The coordinate map rejects a rank-deficient coding basis: such a
+        // basis has no unique coordinate system and cannot bound a finite
+        // index.
+        let map = coding.coordinate_map()?;
         let n = coding.count();
-        let mut transform = IntMatrix::<T>::zeros(shaping.count(), n)?;
-        for i in 0..shaping.count() {
-            for j in 0..n {
-                let value = scaled
-                    .get(i, j)
-                    .try_div_exact(determinant)
-                    .map_err(|_| LatticeError::NotNested)?;
-                transform.set(i, j, value);
+        let mut transform = IntMatrix::<T>::zeros(n, n)?;
+        for row in 0..shaping.count() {
+            // `Some` carries the integral coordinates that reconstruct the
+            // generator exactly, so every accepted row is a genuine element
+            // of the coding lattice.
+            let Some(coordinates) = map.coordinates(shaping.as_matrix().row(row))? else {
+                return Err(LatticeError::NotNested);
+            };
+            for (column, &coordinate) in coordinates.iter().enumerate() {
+                transform.set(row, column, coordinate);
             }
         }
-        // Integral projected coordinates do not prove inclusion: a shaping
-        // vector with a component outside the coding span still projects to
-        // integral coordinates. Reconstruct the shaping basis exactly and
-        // compare, so this type only ever describes a genuine sublattice.
-        if &transform.mul(coding.as_matrix())? != shaping.as_matrix() {
-            return Err(LatticeError::NotNested);
-        }
+        let gram = coding.gram()?;
         Self::new(gram, transform)
     }
 
@@ -145,6 +150,16 @@ impl<T: Int> Nested<T> {
     #[must_use]
     pub const fn transform(&self) -> &IntMatrix<T> {
         &self.transform
+    }
+
+    /// The Hermite normal form of [`transform`](Nested::transform): upper
+    /// triangular with a positive diagonal, related to the transform by row
+    /// operations alone, so its rows generate the same shaping lattice. Its
+    /// diagonal is [`radices`](Nested::radices), and it is the reduction
+    /// basis [`reduce`](Nested::reduce) works over.
+    #[must_use]
+    pub const fn hermite_form(&self) -> &IntMatrix<T> {
+        &self.hermite
     }
 
     /// The index `|Λ_c / Λ_s|`, which is the codebook size.
@@ -173,17 +188,135 @@ impl<T: Int> Nested<T> {
         Gram::new(product)
     }
 
-    /// Writes the `which`-th coset representative, in coding coordinates.
+    /// Reduces `coordinates` to its canonical coset representative.
+    ///
+    /// The reduction walks the retained Hermite form's diagonal in increasing
+    /// order: at step `k` it subtracts `floor(v[k] / H_kk)` times row `k`, so
+    /// the result is the unique representative of the coset inside the box
+    /// `0 <= reduced[k] < H_kk`, the same box the mixed radices count in.
+    ///
+    /// The arithmetic runs in `i128` and only the final vector is narrowed to
+    /// `T`, so an `i32` or `i64` pair has companion headroom for products and
+    /// cancellations wider than its own element; an overflow names the width
+    /// it actually exceeded.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::Range`] with [`RangeError::Shape`] if `coordinates` is
+    /// not `n` long, and with [`RangeError::Overflow`] on a width budget
+    /// exceeded by an intermediate or by the final narrowing.
+    pub fn reduce(&self, coordinates: &[T]) -> Result<Vec<T>, LatticeError> {
+        let n = self.radices.len();
+        if coordinates.len() != n {
+            return Err(RangeError::Shape {
+                expected: n,
+                found: coordinates.len(),
+            }
+            .into());
+        }
+        let mut work: Vec<i128> = Vec::with_capacity(n);
+        for &coordinate in coordinates {
+            work.push(coordinate.widen());
+        }
+        for k in 0..n {
+            // Every pivot is positive: the Hermite form sign-normalizes its
+            // pivots, and a zero pivot would have rejected the pair as
+            // degenerate at construction.
+            let pivot = self.hermite.get(k, k).widen();
+            let quotient = work[k].try_div_floor(pivot)?;
+            if quotient.is_zero() {
+                continue;
+            }
+            work[k] = work[k].rem_euclid(pivot);
+            for (column, value) in work.iter_mut().enumerate().skip(k + 1) {
+                let entry = self.hermite.get(k, column).widen();
+                if entry.is_zero() {
+                    continue;
+                }
+                *value = value.try_sub(quotient.try_mul(entry)?)?;
+            }
+        }
+        let mut reduced = Vec::with_capacity(n);
+        for value in work {
+            reduced.push(T::narrow(value)?);
+        }
+        Ok(reduced)
+    }
+
+    /// Whether `coordinates` lie in the shaping lattice.
+    ///
+    /// A vector is in `Λ_s` exactly when its canonical coset representative is
+    /// zero, so this is [`reduce`](Nested::reduce) tested for vanishing, in
+    /// coding coordinates.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::Range`] if `coordinates` is not `n` long or an
+    /// intermediate exceeds a width budget.
+    pub fn contains(&self, coordinates: &[T]) -> Result<bool, LatticeError> {
+        let reduced = self.reduce(coordinates)?;
+        Ok(reduced.iter().all(|&value| value.is_zero()))
+    }
+
+    /// The index of the coset containing `coordinates`.
+    ///
+    /// The reduced coordinates are the mixed-radix digits of the coset, least
+    /// significant first, so this is the exact inverse of the digit layout
+    /// [`coset_representative`](Nested::coset_representative) writes, widened
+    /// to `u128` so a codebook wider than any single element type can still be
+    /// indexed. The result is always below [`index`](Nested::index).
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::Range`] if `coordinates` is not `n` long or an
+    /// intermediate exceeds a width budget.
+    pub fn coset_index(&self, coordinates: &[T]) -> Result<u128, LatticeError> {
+        let reduced = self.reduce(coordinates)?;
+        // Horner from the most significant digit: the value is
+        // `sum_k digit_k * prod_{j < k} radix_j`, accumulated in checked
+        // `u128`.
+        let mut value: u128 = 0;
+        for k in (0..self.radices.len()).rev() {
+            let digit = u128::try_from(reduced[k].widen()).map_err(|_| RangeError::Overflow {
+                op: Op::Mul,
+                width_bits: u128::BITS,
+            })?;
+            let radix =
+                u128::try_from(self.radices[k].widen()).map_err(|_| RangeError::Overflow {
+                    op: Op::Mul,
+                    width_bits: u128::BITS,
+                })?;
+            value = value.checked_mul(radix).ok_or(RangeError::Overflow {
+                op: Op::Mul,
+                width_bits: u128::BITS,
+            })?;
+            value = value.checked_add(digit).ok_or(RangeError::Overflow {
+                op: Op::Add,
+                width_bits: u128::BITS,
+            })?;
+        }
+        Ok(value)
+    }
+
+    /// Writes the `which`-th coset representative for a `u128` index, in
+    /// coding coordinates.
     ///
     /// Representatives are enumerated in mixed radix over
     /// [`radices`](Nested::radices), so this is a constant-time map from a
-    /// message index to a codeword and never enumerates the codebook.
+    /// message index to a codeword and never enumerates the codebook. The
+    /// `u64` API [`coset_representative`](Nested::coset_representative)
+    /// delegates here, for codebooks whose index exceeds `u64`.
     ///
     /// # Errors
     ///
     /// [`LatticeError::Range`] if `which` is at least the index, or if `out`
-    /// is the wrong length.
-    pub fn coset_representative(&self, which: u64, out: &mut [T]) -> Result<(), LatticeError> {
+    /// is the wrong length. A rejected call leaves `out` exactly as the caller
+    /// left it.
+    pub fn coset_representative_u128(
+        &self,
+        which: u128,
+        out: &mut [T],
+    ) -> Result<(), LatticeError> {
         let n = self.radices.len();
         if out.len() != n {
             return Err(RangeError::Shape {
@@ -213,6 +346,20 @@ impl<T: Int> Nested<T> {
             remaining = next;
         }
         Ok(())
+    }
+
+    /// Writes the `which`-th coset representative, in coding coordinates.
+    ///
+    /// Representatives are enumerated in mixed radix over
+    /// [`radices`](Nested::radices), so this is a constant-time map from a
+    /// message index to a codeword and never enumerates the codebook.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::Range`] if `which` is at least the index, or if `out`
+    /// is the wrong length.
+    pub fn coset_representative(&self, which: u64, out: &mut [T]) -> Result<(), LatticeError> {
+        self.coset_representative_u128(u128::from(which), out)
     }
 
     /// Every coset representative, in coding coordinates.
@@ -257,16 +404,23 @@ impl<T: Int> Nested<T> {
 
 /// One mixed-radix digit of an index: `(digit, remaining / radix)`.
 ///
-/// A radix wider than `u64` can never be reached by a `u64` index — the digit
-/// is the whole remainder and nothing can follow it — so wide radices are
-/// handled directly rather than rejected. The digit is nonnegative and
-/// strictly below `radix`, so narrowing it into `T` cannot lose information.
-fn mixed_radix_digit<T: Int>(radix: T, remaining: u64) -> Result<(T, u64), RangeError> {
-    let Some(modulus) = u64::try_from(radix.widen()).ok() else {
-        return Ok((T::narrow(i128::from(remaining))?, 0));
-    };
-    let digit = T::narrow(i128::from(remaining % modulus))?;
-    Ok((digit, remaining / modulus))
+/// The remainder is a `u128`, so a radix wider than `u64` is reached by a wide
+/// index directly rather than through a `u64` intermediate. The digit is
+/// nonnegative and strictly below `radix`, so narrowing it into `T` cannot
+/// lose information.
+fn mixed_radix_digit<T: Int>(radix: T, remaining: u128) -> Result<(T, u128), RangeError> {
+    // A radix is a positive Hermite diagonal, hence nonnegative and narrower
+    // than `u128`; the conversion cannot fail on a well-formed pair.
+    let modulus = u128::try_from(radix.widen()).map_err(|_| RangeError::Overflow {
+        op: Op::Mul,
+        width_bits: u128::BITS,
+    })?;
+    let digit = remaining % modulus;
+    let as_i128 = i128::try_from(digit).map_err(|_| RangeError::Overflow {
+        op: Op::Mul,
+        width_bits: u128::BITS,
+    })?;
+    Ok((T::narrow(as_i128)?, remaining / modulus))
 }
 
 #[cfg(test)]
@@ -274,7 +428,7 @@ mod tests {
     use super::Nested;
     use crate::basis::Basis;
     use crate::basis::Gram;
-    use crate::error::LatticeError;
+    use crate::error::{LatticeError, RangeError};
     use crate::int::IntMatrix;
     use crate::named::{d_n_basis, e8, zn, zn_basis};
 
@@ -329,10 +483,7 @@ mod tests {
         let mut t = IntMatrix::<i64>::zeros(2, 2).unwrap();
         t.set(0, 0, 1);
         t.set(1, 0, 2);
-        assert_eq!(
-            Nested::new(zn(2).unwrap(), t),
-            Err(LatticeError::Degenerate)
-        );
+        assert_eq!(Nested::new(zn(2).unwrap(), t), Err(LatticeError::Singular));
     }
 
     #[test]
@@ -436,5 +587,204 @@ mod tests {
             pair.coset_representatives(),
             Err(LatticeError::Range(_))
         ));
+    }
+
+    #[test]
+    fn a_scaled_identity_pair_is_built_without_touching_a_determinant() {
+        // 2^16 * I_2 over `i64`: the coding Gram determinant is 2^64, wider
+        // than the element, so any path that forms a determinant first fails.
+        // Solving row by row through the coordinate map never squares the
+        // covolume, and the identical bases solve to the identity transform.
+        let coding = Basis::<i64>::from_rows(2, 2, &[1i64 << 16, 0, 0, 1 << 16]).unwrap();
+        let pair = Nested::from_bases(&coding, &coding).unwrap();
+        assert_eq!(pair.index(), 1);
+        assert_eq!(pair.radices(), vec![1, 1]);
+        assert_eq!(pair.transform(), &IntMatrix::<i64>::identity(2).unwrap());
+        assert_eq!(pair.hermite_form(), &IntMatrix::<i64>::identity(2).unwrap());
+    }
+
+    #[test]
+    fn a_sheared_hermite_reduces_off_diagonal_and_negative_coordinates() {
+        // Generators (1, 2) and (0, 5) are already in Hermite form, so the
+        // retained form keeps the off-diagonal 2: this reduction is genuinely
+        // sheared, and a diagonal-only transform would answer differently.
+        let transform = IntMatrix::<i64>::from_rows(2, 2, &[1, 2, 0, 5]).unwrap();
+        let pair = Nested::new(zn(2).unwrap(), transform).unwrap();
+        assert_eq!(pair.hermite_form().as_slice(), &[1, 2, 0, 5]);
+
+        // Floor reduction, not truncation: negative coordinates reduce up
+        // into the canonical box.
+        assert_eq!(pair.reduce(&[-2, 1]).unwrap(), vec![0, 0]);
+        assert_eq!(pair.reduce(&[1, -3]).unwrap(), vec![0, 0]);
+        assert_eq!(pair.reduce(&[3, 4]).unwrap(), vec![0, 3]);
+
+        // The canonical box holds: digit zero is free, digit one lives in
+        // `[0, 5)`.
+        let reduced = pair.reduce(&[-7, 11]).unwrap();
+        assert_eq!(reduced[0], 0);
+        assert!((0..5).contains(&reduced[1]));
+
+        // Reducing a representative changes nothing.
+        assert_eq!(pair.reduce(&reduced).unwrap(), reduced);
+
+        // Membership is vanishing of the reduction.
+        assert!(pair.contains(&[1, 2]).unwrap());
+        assert!(pair.contains(&[0, 5]).unwrap());
+        assert!(pair.contains(&[-2, 1]).unwrap());
+        assert!(!pair.contains(&[3, 4]).unwrap());
+
+        // The coset index agrees with the representative digits.
+        assert_eq!(pair.coset_index(&[3, 4]).unwrap(), 3);
+        assert_eq!(pair.coset_index(&[-2, 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_quotient_is_invariant_under_adding_shaping_vectors() {
+        // Λ_s rows in coding coordinates: (1, 2) and (0, 5). Adding any
+        // integral combination of them must not move the coset.
+        let transform = IntMatrix::<i64>::from_rows(2, 2, &[1, 2, 0, 5]).unwrap();
+        let pair = Nested::new(zn(2).unwrap(), transform).unwrap();
+        let base = pair.reduce(&[3, 4]).unwrap();
+        let base_index = pair.coset_index(&[3, 4]).unwrap();
+        assert_eq!(base, vec![0, 3]);
+        assert_eq!(base_index, 3);
+        for a in -2..=3i64 {
+            for b in -2..=3i64 {
+                let shifted = [3 + a, 4 + 2 * a + 5 * b];
+                assert_eq!(
+                    pair.reduce(&shifted).unwrap(),
+                    base,
+                    "shift ({a}, {b}) moved the coset"
+                );
+                assert_eq!(pair.coset_index(&shifted).unwrap(), base_index);
+                assert_eq!(
+                    pair.contains(&shifted).unwrap(),
+                    pair.contains(&[3, 4]).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_indices_roundtrip_exhaustively_through_both_apis() {
+        // Every index of a small codebook maps to a distinct representative
+        // and back, through both the `u64` and the `u128` API, in two element
+        // widths.
+        let pair = Nested::new(zn(2).unwrap(), scaled_transform(2, 3)).unwrap();
+        for which in 0..9u128 {
+            let mut wide = [0i64; 2];
+            let mut narrow_api = [0i64; 2];
+            pair.coset_representative_u128(which, &mut wide).unwrap();
+            pair.coset_representative(u64::try_from(which).unwrap(), &mut narrow_api)
+                .unwrap();
+            assert_eq!(wide, narrow_api, "the u64 API diverges from the u128 one");
+            assert_eq!(pair.coset_index(&wide).unwrap(), which);
+            assert!(wide.iter().all(|&digit| (0..3).contains(&digit)));
+        }
+        // Narrow radices in `i32`: index 6, exhaustive over the small width.
+        let transform = IntMatrix::<i32>::from_rows(2, 2, &[2, 0, 0, 3]).unwrap();
+        let pair = Nested::new(zn(2).unwrap(), transform).unwrap();
+        for which in 0..6u128 {
+            let mut out = [0i32; 2];
+            pair.coset_representative_u128(which, &mut out).unwrap();
+            assert_eq!(pair.coset_index(&out).unwrap(), which);
+            assert!(out.iter().all(|&digit| digit >= 0));
+        }
+    }
+
+    #[test]
+    fn a_u128_index_beyond_u64_roundtrips_in_i128() {
+        // Radices (2^40, 2^40): index 2^80, wider than `u64`, in the widest
+        // element type.
+        let radix = 1i128 << 40;
+        let transform = IntMatrix::<i128>::from_rows(2, 2, &[radix, 0, 0, radix]).unwrap();
+        let pair = Nested::new(zn(2).unwrap(), transform).unwrap();
+        assert_eq!(pair.index(), radix * radix);
+        assert!(pair.index() > i128::from(u64::MAX));
+        for which in [
+            0u128,
+            1,
+            (1u128 << 40) - 1,
+            1u128 << 40,
+            (1u128 << 40) + 1,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            (1u128 << 80) - 1,
+        ] {
+            let mut out = [0i128; 2];
+            pair.coset_representative_u128(which, &mut out).unwrap();
+            assert_eq!(pair.coset_index(&out).unwrap(), which);
+            assert!(out.iter().all(|&digit| digit >= 0 && digit < radix));
+        }
+        // One past the index is still rejected, with the output untouched.
+        let mut out = [0i128; 2];
+        let rejected = pair.coset_representative_u128(1u128 << 80, &mut out);
+        assert!(rejected.is_err());
+        assert_eq!(out, [0, 0]);
+    }
+
+    #[test]
+    fn reduction_cancellation_has_companion_headroom() {
+        // The Hermite form keeps the off-diagonal `2^40 - 1` above the pivot
+        // `2^40`. The product `2^24 * (2^40 - 1)` passes through `i128` and
+        // comes back into the `i64` box: an element-width reduction would have
+        // rejected this as an overflow, but the canonical representative is
+        // perfectly representable.
+        let radix = 1i64 << 40;
+        let transform =
+            IntMatrix::<i64>::from_rows(3, 3, &[1, radix - 1, 0, 0, radix, 0, 0, 0, 1]).unwrap();
+        let pair = Nested::new(zn(3).unwrap(), transform).unwrap();
+        assert_eq!(
+            pair.hermite_form().as_slice(),
+            &[1, radix - 1, 0, 0, radix, 0, 0, 0, 1]
+        );
+        let coordinates = [1i64 << 24, 0, 0];
+        assert_eq!(pair.reduce(&coordinates).unwrap(), vec![0, 1 << 24, 0]);
+        // The same reduction indexes the coset: the intermediate left the
+        // `i64` range and came back.
+        assert!(!pair.contains(&coordinates).unwrap());
+        assert_eq!(pair.coset_index(&coordinates).unwrap(), 1u128 << 24);
+    }
+
+    #[test]
+    fn reduce_reports_the_width_it_actually_exceeded() {
+        // The already-reduced Hermite form [[1, 2, 0], [0, 3, 0], [0, 0, 1]]
+        // keeps the off-diagonal 2. An `i128` input at the type maximum drives
+        // the quotient into a product wider than the companion width, and the
+        // error names 128 rather than any element width.
+        let transform = IntMatrix::<i128>::from_rows(3, 3, &[1, 2, 0, 0, 3, 0, 0, 0, 1]).unwrap();
+        let pair = Nested::new(zn(3).unwrap(), transform).unwrap();
+        let mut coordinates = vec![0i128; 3];
+        coordinates[0] = i128::MAX;
+        let error = pair
+            .reduce(&coordinates)
+            .expect_err("the companion width must overflow");
+        let LatticeError::Range(RangeError::Overflow { width_bits, .. }) = error else {
+            panic!("expected a 128-bit overflow, got {error:?}");
+        };
+        assert_eq!(width_bits, 128);
+    }
+
+    #[test]
+    fn the_quotient_apis_validate_shape_and_preserve_rejected_outputs() {
+        let pair = Nested::new(zn(2).unwrap(), scaled_transform(2, 2)).unwrap();
+        // Wrong-length coordinates are a shape error, never a panic.
+        assert!(matches!(
+            pair.reduce(&[0, 0, 0]),
+            Err(LatticeError::Range(_))
+        ));
+        assert!(matches!(pair.contains(&[0]), Err(LatticeError::Range(_))));
+        assert!(matches!(
+            pair.coset_index(&[0, 0, 0]),
+            Err(LatticeError::Range(_))
+        ));
+        // A wide index at or beyond the codebook size is rejected with the
+        // output untouched, and the delegating `u64` API keeps the behavior.
+        let mut out = [7i64; 2];
+        assert!(pair.coset_representative_u128(4, &mut out).is_err());
+        let rejected = pair.coset_representative_u128(u128::MAX, &mut out);
+        assert!(rejected.is_err());
+        assert!(pair.coset_representative(4, &mut out).is_err());
+        assert_eq!(out, [7, 7]);
     }
 }

@@ -39,7 +39,7 @@
 
 use crate::basis::Gram;
 use crate::error::{RangeError, ReduceError};
-use crate::int::{Int, IntMatrix};
+use crate::int::{Int, IntMatrix, ff_update};
 
 /// The fraction-free Gram–Schmidt data of a positive-definite Gram matrix.
 #[derive(Debug, Clone)]
@@ -69,8 +69,9 @@ impl<T: Int> Gso<T> {
     ///
     /// [`ReduceError::NotFullRank`] if some leading principal minor is not
     /// positive, which by Sylvester means the matrix is not positive definite
-    /// and so is not the Gram matrix of a basis; [`ReduceError::Range`] if an
-    /// intermediate exceeds the element width.
+    /// and so is not the Gram matrix of a basis; [`ReduceError::Range`] if a
+    /// stored minor exceeds `T` or an update exceeds its checked companion
+    /// width (see [`crate::int`]).
     pub fn new(gram: &Gram<T>) -> Result<Self, ReduceError> {
         Self::from_symmetric_matrix(gram.as_matrix())
     }
@@ -127,10 +128,13 @@ impl<T: Int> Gso<T> {
             for i in k + 1..n {
                 let leading = self.upper[i * n + k];
                 for j in i..n {
-                    let cross = self.upper[i * n + j]
-                        .try_mul(pivot)?
-                        .try_sub(leading.try_mul(self.upper[k * n + j])?)?;
-                    let value = cross.try_div_exact(previous)?;
+                    let value = ff_update(
+                        self.upper[i * n + j],
+                        pivot,
+                        leading,
+                        self.upper[k * n + j],
+                        previous,
+                    )?;
                     self.upper[i * n + j] = value;
                     self.upper[j * n + i] = value;
                 }
@@ -183,10 +187,18 @@ impl<T: Int> Gso<T> {
         let previous_start = previous * n;
         let current_start = k * n;
         let lambda = self.upper[previous_start + k];
-        let new_minor = previous_minor
-            .try_mul(next_minor)?
-            .try_add(lambda.try_mul(lambda)?)?
-            .try_div_exact(old_minor)?;
+        // Every minor of a positive-definite factorization is strictly
+        // positive, so this negation cannot fail. It turns the swap's sums
+        // `a * b + c * d` into the subtraction form `a * b - c * d` that
+        // [`ff_update`] evaluates at the width companion.
+        let negative_previous_minor = previous_minor.try_neg()?;
+        let new_minor = ff_update(
+            lambda,
+            lambda,
+            negative_previous_minor,
+            next_minor,
+            old_minor,
+        )?;
 
         let (previous_updates, current_updates) = self.update.split_at_mut(n);
         for j in 0..previous {
@@ -204,14 +216,20 @@ impl<T: Int> Gso<T> {
                     .zip(previous_row[k + 1..].iter())
                     .zip(current_row[k + 1..].iter())
             {
-                *previous_out = previous_lambda
-                    .try_mul(lambda)?
-                    .try_add(current_lambda.try_mul(previous_minor)?)?
-                    .try_div_exact(old_minor)?;
-                *current_out = previous_lambda
-                    .try_mul(next_minor)?
-                    .try_sub(current_lambda.try_mul(lambda)?)?
-                    .try_div_exact(old_minor)?;
+                *previous_out = ff_update(
+                    previous_lambda,
+                    lambda,
+                    current_lambda,
+                    negative_previous_minor,
+                    old_minor,
+                )?;
+                *current_out = ff_update(
+                    previous_lambda,
+                    next_minor,
+                    current_lambda,
+                    lambda,
+                    old_minor,
+                )?;
             }
         }
 
@@ -485,5 +503,34 @@ mod tests {
         adjacent_swap_updates_match::<i32>();
         adjacent_swap_updates_match::<i64>();
         adjacent_swap_updates_match::<i128>();
+    }
+
+    #[test]
+    fn representable_refactor_and_swap_results_use_the_companion_width() {
+        // G = [[p, p - 1], [p - 1, p]] with p = 2^16: the refactor forms
+        // p * p and (p - 1) * (p - 1), both above i32::MAX, while the minor
+        // p^2 - (p - 1)^2 = 2p - 1 fits. The adjacent swap then forms
+        // (p - 1)^2 over d_1 = p, with a representable result.
+        let p = 1i32 << 16;
+        let gram = Gram::<i32>::from_rows(2, &[p, p - 1, p - 1, p]).unwrap();
+        let mut gso = Gso::new(&gram).unwrap();
+        assert_eq!(gso.minor(2), 2 * p - 1);
+        assert_eq!(gso.lambda(1, 0), p - 1);
+
+        let mut matrix = gram.as_matrix().clone();
+        matrix.swap_rows(0, 1);
+        matrix.swap_cols(0, 1);
+        gso.swap_adjacent(1).unwrap();
+        assert_eq!(
+            gso,
+            Gso::new(&Gram::new(matrix).unwrap()).unwrap(),
+            "the swap update must match a fresh factorization"
+        );
+
+        // The same shape at i64 width, where p * p = 2^64 is above i64::MAX.
+        let p = 1i64 << 32;
+        let gram = Gram::<i64>::from_rows(2, &[p, p - 1, p - 1, p]).unwrap();
+        let gso = Gso::new(&gram).unwrap();
+        assert_eq!(gso.minor(2), 2 * p - 1);
     }
 }

@@ -205,14 +205,24 @@ impl fmt::Display for ReduceError {
 pub enum LatticeError {
     /// A modulus was zero, or otherwise outside the supported range.
     BadModulus,
-    /// A supplied support was malformed: unsorted, out of range, duplicated,
-    /// or of inconsistent degree.
+    /// A supplied sparse support was malformed: unsorted, out of range,
+    /// duplicated, or of inconsistent degree. Slice-length mismatches use
+    /// [`RangeError::Shape`] instead.
     BadSupport,
-    /// A nested pair failed its inclusion check: the fine lattice is not a
-    /// sublattice of the coarse one.
+    /// A nested pair failed its inclusion check: the shaping (coarse) lattice
+    /// is not a sublattice of the coding (fine) one.
     NotNested,
-    /// A basis was degenerate for the requested construction.
+    /// The requested geometry was empty or below the family's minimum rank.
     Degenerate,
+    /// A Gram matrix was square but not symmetric.
+    NotSymmetric,
+    /// A rational reduction parameter was outside `(1/4, 1)`.
+    InvalidDelta,
+    /// A scaled presentation had a non-positive scale, or its numerator
+    /// inner products were not divisible by that scale.
+    InvalidScale,
+    /// A basis or transform was rank deficient where full rank was required.
+    Singular,
     /// The exact integer path exceeded its width budget.
     Range(RangeError),
 }
@@ -229,7 +239,11 @@ impl fmt::Display for LatticeError {
             Self::BadModulus => f.write_str("modulus is out of range"),
             Self::BadSupport => f.write_str("support is malformed"),
             Self::NotNested => f.write_str("lattices are not nested"),
-            Self::Degenerate => f.write_str("basis is degenerate"),
+            Self::Degenerate => f.write_str("geometry is degenerate"),
+            Self::NotSymmetric => f.write_str("matrix is not symmetric"),
+            Self::InvalidDelta => f.write_str("reduction parameter is out of range"),
+            Self::InvalidScale => f.write_str("scaled presentation is not integral"),
+            Self::Singular => f.write_str("basis is singular"),
             Self::Range(e) => write!(f, "{e}"),
         }
     }
@@ -378,7 +392,17 @@ mod tests {
             (LatticeError::BadModulus, "modulus is out of range"),
             (LatticeError::BadSupport, "support is malformed"),
             (LatticeError::NotNested, "lattices are not nested"),
-            (LatticeError::Degenerate, "basis is degenerate"),
+            (LatticeError::Degenerate, "geometry is degenerate"),
+            (LatticeError::NotSymmetric, "matrix is not symmetric"),
+            (
+                LatticeError::InvalidDelta,
+                "reduction parameter is out of range",
+            ),
+            (
+                LatticeError::InvalidScale,
+                "scaled presentation is not integral",
+            ),
+            (LatticeError::Singular, "basis is singular"),
             (
                 LatticeError::from(overflow()),
                 "multiplication overflowed 64-bit integer",

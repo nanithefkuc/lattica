@@ -109,7 +109,8 @@ fn materializing_enumerations_allocate_as_promised() {
     let gram = d_n::<i64>(4).unwrap();
 
     let relevant_allocations = allocations_during(|| {
-        assert!(!relevant_vectors(&gram, 1 << 20).unwrap().is_empty());
+        // D_4 has 24 Voronoi-relevant vectors, its root system.
+        assert_eq!(relevant_vectors(&gram, 1 << 20).unwrap().len(), 24);
     });
     assert!(
         relevant_allocations > 0,

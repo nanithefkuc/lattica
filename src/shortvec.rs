@@ -9,22 +9,42 @@
 //! plausible one.
 //!
 //! Instead this uses the fraction-free (Bareiss) factorization, which is
-//! integral. Writing `D_k` for the `k`-by-`k` leading principal minor of `G`
-//! with `D_0 = 1`, and `U` for the Bareiss upper-triangular form, the quadratic
-//! form separates exactly:
+//! integral. Writing `D_k` for the `k`-by-`k` leading principal minor of the
+//! block being factored, with `D_0 = 1`, and `U` for the Bareiss
+//! upper-triangular form, the quadratic form separates exactly:
 //!
 //! ```text
-//! c G cᵀ  =  Σ_k  S_k² / (D_k · D_{k+1}),    S_k = Σ_{j ≥ k} U[k][j] · c_j
+//! c G cᵀ  =  Σ_k  S_k² / w_k,    S_k = Σ_{j ≥ k} U[k][j] · c_j
 //! ```
 //!
-//! with every `S_k`, `U[k][j]` and `D_k` an integer. Scaling by
-//! `L = lcm_k(D_k · D_{k+1})` clears the denominators, so the pruning test at
-//! every node is a comparison between two integers. There is no rounding
-//! anywhere, and completeness is a consequence of the arithmetic rather than of
-//! an error budget.
+//! with every `S_k`, `U[k][j]` and `w_k` an integer. Two structures keep the
+//! numbers small enough to matter. The Gram is first split along its zero
+//! couplings into orthogonal connected components and each component is
+//! factored on its own, so Bareiss minors never multiply across blocks that
+//! cannot interact. Then every factorization row is divided by the greatest
+//! common divisor of its own coefficients and its two adjacent minors, which
+//! cancels the shared growth of scalar diagonals and structured blocks before
+//! any denominator is formed.
+//!
+//! The walk carries the partial norm as a reduced nonnegative rational
+//! `(num, den)` rather than one globally scaled integer. Each term is reduced
+//! independently, cancelling factors before a square that would exceed the
+//! working width; fraction addition cancels common denominator factors before
+//! forming their product. There is no rounding, and completeness follows from
+//! the exact arithmetic rather than an error budget.
+//!
+//! # What the ceiling does not cover
+//!
+//! Before row cancellation the last raw denominator is
+//! `D_{n-1} · D_n = det(G)² · (G⁻¹)[n,n]`, and a skewed lattice still drives
+//! tails, coordinates, and intermediate products toward the `i128` output
+//! budget. Component splitting and row cancellation remove avoidable growth;
+//! they do not make every intermediate fit for every radius. An irreducible
+//! overflow is reported explicitly as [`EnumerationError::Range`], possibly
+//! after some vectors were already emitted.
 //!
 //! Positive-definiteness falls out of the same factorization: `G` is positive
-//! definite exactly when every `D_k` is positive (Sylvester), which the
+//! definite exactly when every pivot is positive (Sylvester), which the
 //! factorization computes on the way past.
 //!
 //! # Relationship to the decoder
@@ -37,7 +57,7 @@
 
 use crate::basis::Gram;
 use crate::error::{EnumerationError, Op, RangeError};
-use crate::int::Int;
+use crate::int::{Int, ff_update};
 
 /// Default ceiling on nodes visited by one enumeration.
 ///
@@ -135,12 +155,16 @@ impl<O: EnumerationObserver> EnumerationObserver for &mut O {
     }
 }
 
-/// Reusable enumeration buffers: the widened Gram factored in place, the
-/// cleared-denominator weights, and the depth-first coordinates.
+/// Reusable enumeration buffers: the widened Gram factored in place into
+/// normalized per-component triangular coefficients, the positive row
+/// denominators, the depth-first coordinates, and the component bookkeeping
+/// (one label slot per index plus a reusable member queue).
 struct Buffers {
     upper: Vec<i128>,
     weights: Vec<i128>,
     coords: Vec<i128>,
+    labels: Vec<usize>,
+    members: Vec<usize>,
 }
 
 impl Buffers {
@@ -149,6 +173,8 @@ impl Buffers {
             upper: vec![0i128; n * n],
             weights: vec![0i128; n],
             coords: vec![0i128; n],
+            labels: vec![usize::MAX; n],
+            members: Vec::with_capacity(n),
         }
     }
 }
@@ -201,27 +227,27 @@ where
     if n == 0 {
         return Ok(0);
     }
-    let scale = factor_into(&mut buffers.upper, &mut buffers.weights, gram, n)?;
-    let limit = mul(radius_sq, scale)?;
+    factor_into(buffers, gram, n)?;
 
     let Buffers {
         upper,
         weights,
         coords,
+        ..
     } = buffers;
     let mut walk = Walk {
         upper,
         weights,
-        scale,
         n,
-        limit,
+        radius: radius_sq,
         coords: &mut coords[..],
         budget,
         nodes: 0,
         observer,
         visit,
     };
-    walk.descend(n, 0, 0)?;
+    // The root partial norm is zero over one.
+    walk.descend(n, (0, 1), 0)?;
     Ok(walk.nodes)
 }
 /// Finds the minimal squared norm and the kissing number of a lattice.
@@ -310,72 +336,143 @@ fn census_core<T: Int, O: EnumerationObserver>(
     })
 }
 
-/// Factors the widened Gram into caller-owned buffers: `upper` holds the
-/// Gram on entry and the Bareiss upper-triangular form on success, and
-/// `weights` holds the cleared denominators. Returns the denominator scale.
+/// Factors the widened Gram into caller-owned buffers, rejecting a
+/// non-positive-definite form before any callback can run: `upper` holds the
+/// Gram on entry and the component-wise normalized Bareiss upper-triangular
+/// coefficients on success, and `weights` holds the positive row
+/// denominators `w_k`.
 ///
-/// Only the leading `n`-by-`n` entries of `upper` and the leading `n`
-/// entries of `weights` are written; the caller sizes them at least so.
+/// The Gram is split along its zero couplings into orthogonal connected
+/// components; each component's principal submatrix is factored with Bareiss
+/// in place, strided over the component's ascending member list, and each
+/// finished row is divided by the greatest common divisor of its
+/// coefficients and its two adjacent minors. That divisor divides both
+/// minors, so the row denominator stays an exact integer while the shared
+/// growth cancels before any product forms.
+///
+/// Only the leading `n`-by-`n` entries of `upper`, the leading `n` entries
+/// of `weights` and `labels`, and at most `n` slots of `members` are
+/// written; the caller sizes them at least so, and no step allocates.
 fn factor_into<T: Int>(
-    upper: &mut [i128],
-    weights: &mut [i128],
+    buffers: &mut Buffers,
     gram: &Gram<T>,
     n: usize,
-) -> Result<i128, EnumerationError> {
+) -> Result<(), EnumerationError> {
+    let Buffers {
+        upper,
+        weights,
+        labels,
+        members,
+        ..
+    } = buffers;
     for i in 0..n {
         for j in 0..n {
             upper[i * n + j] = gram.entry(i, j).widen();
         }
     }
-    let mut prev = 1i128;
-    for k in 0..n {
-        let pivot = upper[k * n + k];
+
+    // Label the orthogonal connected components: indices joined by a chain
+    // of nonzero off-diagonal entries. Labels restart from the sentinel each
+    // call; the member queue keeps its capacity across calls.
+    for slot in labels.iter_mut().take(n) {
+        *slot = usize::MAX;
+    }
+    let mut components = 0;
+    for seed in 0..n {
+        if labels[seed] != usize::MAX {
+            continue;
+        }
+        labels[seed] = components;
+        members.clear();
+        members.push(seed);
+        let mut head = 0;
+        while head < members.len() {
+            let i = members[head];
+            head += 1;
+            for (j, label) in labels.iter_mut().enumerate().take(n) {
+                if i != j && !gram.entry(i, j).is_zero() && *label == usize::MAX {
+                    *label = components;
+                    members.push(j);
+                }
+            }
+        }
+        components += 1;
+    }
+
+    // Factor each component over its ascending member list, normalizing
+    // every finished row before moving on. A later step never revisits an
+    // eliminated row, so in-place normalization cannot corrupt a pivot.
+    for component in 0..components {
+        members.clear();
+        for (j, &label) in labels.iter().enumerate().take(n) {
+            if label == component {
+                members.push(j);
+            }
+        }
+        factor_component(upper, weights, n, members)?;
+    }
+    Ok(())
+}
+
+/// Bareiss-factorizes one component's principal submatrix in place and
+/// normalizes each row.
+///
+/// `members` lists the component's indices in ascending order. On success
+/// the rows hold the normalized coefficients and `weights` the positive row
+/// denominators; a nonpositive pivot rejects the form with
+/// [`EnumerationError::NotALattice`] before any walk starts.
+fn factor_component(
+    upper: &mut [i128],
+    weights: &mut [i128],
+    n: usize,
+    members: &[usize],
+) -> Result<(), EnumerationError> {
+    let mut previous_minor = 1i128;
+    for (position, &row) in members.iter().enumerate() {
+        let pivot = upper[row * n + row];
         // Sylvester: a symmetric matrix is positive definite exactly when
         // every leading principal minor is positive. Bareiss produces them
         // on the diagonal, so the check is free here.
         if pivot <= 0 {
             return Err(EnumerationError::NotALattice);
         }
-        for i in k + 1..n {
-            let leading = upper[i * n + k];
-            for j in k + 1..n {
-                let cross = sub(
-                    mul(upper[i * n + j], pivot)?,
-                    mul(leading, upper[k * n + j])?,
+        for &other in &members[position + 1..] {
+            let leading = upper[other * n + row];
+            for &column in &members[position + 1..] {
+                upper[other * n + column] = ff_update(
+                    upper[other * n + column],
+                    pivot,
+                    leading,
+                    upper[row * n + column],
+                    previous_minor,
                 )?;
-                upper[i * n + j] = exact_div(cross, prev)?;
             }
-            upper[i * n + k] = 0;
+            upper[other * n + row] = 0;
         }
-        prev = pivot;
-    }
 
-    // Denominators D_k * D_{k+1}, with D_0 = 1, formed in the weights
-    // buffer and turned into cleared weights in place.
-    let mut previous_minor = 1i128;
-    for k in 0..n {
-        let minor = upper[k * n + k];
-        weights[k] = mul(previous_minor, minor)?;
-        previous_minor = minor;
+        // Normalize the finished row by the common divisor of its
+        // coefficients and both adjacent minors. The divisor divides each
+        // minor, so the denominator `D_prev · D_curr / g²` stays an exact
+        // integer, formed here as the product of the two quotients.
+        let mut divisor = gcd(previous_minor, pivot);
+        for &column in &members[position..] {
+            divisor = gcd(divisor, upper[row * n + column]);
+        }
+        for &column in &members[position..] {
+            upper[row * n + column] = exact_div(upper[row * n + column], divisor)?;
+        }
+        weights[row] = mul(previous_minor / divisor, pivot / divisor)?;
+        previous_minor = pivot;
     }
-
-    let mut scale = 1i128;
-    for &denominator in weights.iter().take(n) {
-        scale = lcm(scale, denominator)?;
-    }
-    for weight in weights.iter_mut().take(n) {
-        *weight = exact_div(scale, *weight)?;
-    }
-    Ok(scale)
+    Ok(())
 }
 
 /// Depth-first traversal state.
 struct Walk<'a, F, O> {
     upper: &'a [i128],
     weights: &'a [i128],
-    scale: i128,
     n: usize,
-    limit: i128,
+    radius: i128,
     coords: &'a mut [i128],
     budget: u64,
     nodes: u64,
@@ -384,12 +481,18 @@ struct Walk<'a, F, O> {
 }
 
 impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
-    /// Chooses coordinate `remaining - 1`, with `acc` the scaled partial norm
-    /// and `tail` the exact suffix sum of the coordinates already fixed.
+    /// Chooses coordinate `remaining - 1`, with `acc` the reduced
+    /// nonnegative rational partial norm `(num, den)` and `tail` the exact
+    /// suffix sum of the coordinates already fixed.
     ///
     /// The caller forms that suffix sum once for the whole sibling group, so
-    /// no node recomputes an dot product that its parent could amortize.
-    fn descend(&mut self, remaining: usize, acc: i128, tail: i128) -> Result<(), EnumerationError> {
+    /// no node recomputes a dot product that its parent could amortize.
+    fn descend(
+        &mut self,
+        remaining: usize,
+        acc: (i128, i128),
+        tail: i128,
+    ) -> Result<(), EnumerationError> {
         self.nodes += 1;
         self.observer.node();
         if self.nodes > self.budget {
@@ -404,10 +507,11 @@ impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
             if coords.iter().all(|&c| c == 0) {
                 return Ok(());
             }
-            // Every level contributed `S_k² · weights[k]` on the way down,
-            // so `acc` now holds exactly `c G cᵀ · scale`.
+            // Every level contributed `S_k² / w_k` on the way down, so
+            // `acc` now holds exactly `c G cᵀ`, and the form is integral:
+            // the division is exact for every emitted vector.
             self.observer.leaf_norm();
-            let norm_sq = exact_div(acc, self.scale)?;
+            let norm_sq = exact_div(acc.0, acc.1)?;
             (self.visit)(coords, norm_sq);
             return Ok(());
         }
@@ -415,12 +519,23 @@ impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
         let n = self.n;
         let diagonal = self.upper[k * n + k];
 
-        // S_k² · weights[k] ≤ limit - acc, so |S_k| ≤ isqrt((limit - acc) / w).
-        let room = sub(self.limit, acc)?;
-        if room < 0 {
+        // Room for row `k` is `radius - acc` as a fraction; the bound on
+        // `|S_k|` follows from `S_k² / w_k ≤ room` after cancelling the gcds
+        // that keep the product inside the width.
+        let room_num = sub(mul(self.radius, acc.1)?, acc.0)?;
+        if room_num < 0 {
             return Ok(());
         }
-        let bound = isqrt(room / self.weights[k]);
+        let bound = if acc.1 == 1 {
+            isqrt(mul(room_num, self.weights[k])?)
+        } else {
+            let reduced = gcd(room_num, acc.1);
+            let numerator = room_num / reduced;
+            let denominator = acc.1 / reduced;
+            let cancelled = gcd(self.weights[k], denominator);
+            let product = mul(numerator, self.weights[k] / cancelled)?;
+            isqrt(floor_div(product, denominator / cancelled))
+        };
 
         let lo = ceil_div(sub(neg(bound)?, tail)?, diagonal);
         let hi = floor_div(sub(bound, tail)?, diagonal);
@@ -450,13 +565,23 @@ impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
         let mut value = lo;
         while value <= hi {
             let s = add(mul(diagonal, value)?, tail)?;
-            let next = add(acc, mul(mul(s, s)?, self.weights[k])?)?;
-            if next <= self.limit {
-                self.coords[k] = value;
-                let child_tail = add(mul(child_diagonal, value)?, child_base)?;
-                self.descend(k, next, child_tail)?;
-            }
-            value += 1;
+            // Each candidate adds its own term to the inherited partial
+            // norm; the sum is formed fresh so siblings never accumulate
+            // into one another. A zero suffix skips the fraction entirely.
+            let child_acc = if s != 0 {
+                frac_add((acc.0, acc.1), square_over(s, self.weights[k])?)?
+            } else {
+                (acc.0, acc.1)
+            };
+            // The interval was derived from this exact rational inequality;
+            // a second cross-product comparison would only add overflow risk.
+            self.coords[k] = value;
+            let child_tail = add(mul(child_diagonal, value)?, child_base)?;
+            self.descend(k, child_acc, child_tail)?;
+            value = match value.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
         }
         self.coords[k] = 0;
         Ok(())
@@ -490,25 +615,97 @@ fn exact_div(a: i128, b: i128) -> Result<i128, RangeError> {
     if b == 0 {
         return Err(overflow(Op::Div));
     }
+    if b == -1 {
+        // `i128::MIN / -1` leaves the width; the negation reports it instead
+        // of letting the machine panic.
+        return a.checked_neg().ok_or_else(|| overflow(Op::Div));
+    }
     if a % b != 0 {
         return Err(RangeError::InexactDivision);
     }
     Ok(a / b)
 }
 
-fn lcm(a: i128, b: i128) -> Result<i128, RangeError> {
-    if a == 0 || b == 0 {
-        return Ok(0);
+/// Greatest common divisor over magnitudes. Every call has a positive
+/// denominator or minor, so the result is representable even for a minimum
+/// signed numerator.
+fn gcd(a: i128, b: i128) -> i128 {
+    let mut x = a.unsigned_abs();
+    let mut y = b.unsigned_abs();
+    if x == 1 || y == 1 {
+        return 1;
     }
-    let (left, right) = (a.abs(), b.abs());
-    let mut x = left;
-    let mut y = right;
+    if let (Ok(mut left), Ok(mut right)) = (u64::try_from(x), u64::try_from(y)) {
+        while right != 0 {
+            (left, right) = (right, left % right);
+        }
+        return i128::from(left);
+    }
     while y != 0 {
         let remainder = x % y;
         x = y;
         y = remainder;
     }
-    mul(left / x, right)
+    i128::try_from(x).expect("gcd is bounded by a positive denominator or minor")
+}
+
+/// `S² / w` as a reduced pair. A square that fits is reduced directly;
+/// otherwise common factors cancel before multiplication.
+///
+/// `w` is positive on every path. `S == 0` yields the reduced zero, which
+/// lets the walk skip the fraction addition entirely.
+fn square_over(s: i128, w: i128) -> Result<(i128, i128), RangeError> {
+    if w == 1 {
+        return Ok((mul(s, s)?, 1));
+    }
+    if let Some(square) = s.checked_mul(s) {
+        let divisor = gcd(square, w);
+        return Ok((square / divisor, w / divisor));
+    }
+    let divisor = gcd(s, w);
+    let quotient = s / divisor;
+    let rest = w / divisor;
+    let shared = gcd(divisor, rest);
+    let numerator = mul(mul(divisor / shared, quotient)?, quotient)?;
+    Ok((numerator, rest / shared))
+}
+
+/// Sum of two reduced nonnegative fractions, cancelling the gcd of the
+/// denominators before the cross products and reducing the result.
+///
+/// A reduced zero short-circuits: the walk adds many zero terms on the way
+/// down, and a zero operand would otherwise degrade the cancellations into
+/// truncating divisions.
+fn frac_add(left: (i128, i128), right: (i128, i128)) -> Result<(i128, i128), RangeError> {
+    let (left_num, left_den) = left;
+    let (right_num, right_den) = right;
+    if right_num == 0 {
+        return Ok((left_num, left_den));
+    }
+    if left_num == 0 {
+        return Ok((right_num, right_den));
+    }
+    if left_den == 1 && right_den == 1 {
+        return Ok((add(left_num, right_num)?, 1));
+    }
+    if left_den == 1 {
+        return Ok((add(mul(left_num, right_den)?, right_num)?, right_den));
+    }
+    if right_den == 1 {
+        return Ok((add(left_num, mul(right_num, left_den)?)?, left_den));
+    }
+    let shared = gcd(left_den, right_den);
+    let numerator = add(
+        mul(left_num, right_den / shared)?,
+        mul(right_num, left_den / shared)?,
+    )?;
+    // For reduced operands only a factor of `shared` can cancel from the
+    // numerator. Remove it before forming the new denominator.
+    let divisor = gcd(numerator, shared);
+    Ok((
+        numerator / divisor,
+        mul(left_den / shared, right_den / divisor)?,
+    ))
 }
 
 fn isqrt(value: i128) -> i128 {
@@ -516,17 +713,28 @@ fn isqrt(value: i128) -> i128 {
     i128::try_from(magnitude.isqrt()).unwrap_or(i128::MAX)
 }
 
+/// Floor division. Every divisor on the enumeration path is positive (a
+/// pivot, a row denominator, or a fraction denominator), which is also the
+/// only regime in which Rust's `/` and `%` cannot panic on `(i128::MIN,
+/// -1)`; the truncation adjust below is exact for any dividend.
 fn floor_div(a: i128, b: i128) -> i128 {
-    let q = a / b;
+    let quotient = a / b;
     if a % b != 0 && ((a < 0) != (b < 0)) {
-        q - 1
+        quotient - 1
     } else {
-        q
+        quotient
     }
 }
 
+/// Ceiling division for a positive divisor, written without negating the
+/// dividend so `a == i128::MIN` cannot overflow.
 fn ceil_div(a: i128, b: i128) -> i128 {
-    -floor_div(-a, b)
+    let quotient = a / b;
+    if a >= 0 && a % b != 0 {
+        quotient + 1
+    } else {
+        quotient
+    }
 }
 /// Unstable short-vector enumeration surface: benchmark counters and reusable
 /// buffers. Reachable externally only through the `internals` facade.
@@ -572,7 +780,7 @@ pub(crate) mod unstable {
         pub leaves: u64,
         /// Exact multiply-add terms formed by the amortized per-level tail sums.
         pub tail_terms: u64,
-        /// Exact norms derived at leaves from the accumulated scaled sum.
+        /// Exact norms derived at leaves from the accumulated partial norm.
         pub leaf_norms: u64,
     }
 
@@ -617,10 +825,12 @@ pub(crate) mod unstable {
     }
     /// Reusable exact-enumeration buffers for one dimension.
     ///
-    /// The scratch holds the factored form's working storage across calls: the
-    /// widened Gram factored in place, the cleared-denominator weights, and the
-    /// depth-first coordinates. Each call re-factors its Gram, so the scratch
-    /// carries no lattice between calls — only the allocation.
+    /// The scratch holds the factored form's working storage across calls:
+    /// the widened Gram factored in place into normalized per-component
+    /// coefficients, the positive row denominators, the depth-first
+    /// coordinates, and the component bookkeeping. Each call re-factors its
+    /// Gram, so the scratch carries no lattice between calls — only the
+    /// allocation.
     ///
     /// A rejected call leaves the scratch reusable, though not untouched: the
     /// factorization's positive-definiteness test, fallible narrowing, i128
@@ -1010,5 +1220,244 @@ mod tests {
             scratch.for_each(&big, -1, DEFAULT_NODE_BUDGET, |_, _| {}),
             Err(EnumerationError::InvalidRadius { .. })
         ));
+    }
+
+    /// 2·I₆₄: sixty-four mutually orthogonal axes of squared length two. The
+    /// census radius is the minimal diagonal, two, so the survivors are
+    /// exactly the ±unit coordinate vectors, each of squared norm two. The
+    /// form is also the extreme case of the component split: sixty-four
+    /// singleton blocks.
+    #[test]
+    fn doubled_axes_of_sixty_four_census_every_unit_pair() {
+        let mut data = vec![0i128; 64 * 64];
+        for i in 0..64 {
+            data[i * 64 + i] = 2;
+        }
+        let g = Gram::<i128>::from_rows(64, &data).unwrap();
+
+        let counted = census(&g, DEFAULT_NODE_BUDGET).unwrap();
+        assert_eq!(counted.min_norm_sq, Some(2));
+        assert_eq!(counted.kissing_number, 128);
+        assert_eq!(counted.total, 128);
+
+        let mut seen = 0u64;
+        for_each_short(&g, 2, DEFAULT_NODE_BUDGET, |coords, norm_sq| {
+            assert_eq!(norm_sq, 2);
+            assert_eq!(coords.iter().filter(|&&value| value != 0).count(), 1);
+            assert!(coords.iter().any(|&value| value == 1 || value == -1));
+            seen += 1;
+        })
+        .unwrap();
+        assert_eq!(seen, 128);
+    }
+
+    /// A connected two-dimensional Gram whose Bareiss minors share huge
+    /// powers of two: the hexagonal form scaled by 2³². The global-scale
+    /// predecessor formed `radius · lcm(weights)` = 2³³ · 3·2⁹⁷ = 3·2¹³⁰,
+    /// past `i128`; per-row cancellation keeps every intermediate near 2⁶⁶
+    /// and the walk finishes with exactly the six scaled minimal vectors.
+    #[test]
+    fn connected_gram_with_huge_common_factors_survives_the_walk() {
+        let scale = 1i128 << 32;
+        let g = Gram::<i128>::from_rows(2, &[2 * scale, -scale, -scale, 2 * scale]).unwrap();
+
+        let counted = census(&g, DEFAULT_NODE_BUDGET).unwrap();
+        assert_eq!(counted.min_norm_sq, Some(1i128 << 33));
+        assert_eq!(counted.kissing_number, 6);
+        assert_eq!(counted.total, 6);
+
+        let mut found = Vec::new();
+        for_each_short(&g, 1i128 << 33, DEFAULT_NODE_BUDGET, |coords, norm_sq| {
+            assert_eq!(g.norm_sq(coords).unwrap(), norm_sq);
+            found.push((coords.to_vec(), norm_sq));
+        })
+        .unwrap();
+        assert_eq!(found.len(), 6);
+        for (_, norm_sq) in &found {
+            assert_eq!(*norm_sq, 1i128 << 33);
+        }
+        let mut coordinates: Vec<Vec<i128>> = found.into_iter().map(|(coords, _)| coords).collect();
+        coordinates.sort();
+        let mut expected = vec![
+            vec![-1, -1],
+            vec![-1, 0],
+            vec![0, -1],
+            vec![0, 1],
+            vec![1, 0],
+            vec![1, 1],
+        ];
+        expected.sort();
+        assert_eq!(coordinates, expected);
+    }
+
+    /// Construction A over RM(1,5): the generator rows are the constant word
+    /// and the five coordinate functions on the 32 points of F₂⁵, built
+    /// deterministically. The lattice {x : x mod 2 ∈ C} has minimum distance
+    /// 4 — the code's minimum weight is 16, so no lighter parity pattern
+    /// occurs, and 2eᵢ attains four — with exactly 64 shortest vectors ±2eᵢ.
+    #[test]
+    fn reed_muller_construction_a_recovers_min_norm_and_kissing() {
+        const POINTS: usize = 32;
+        let mut generator = vec![0i128; 6 * POINTS];
+        for row in 0..6 {
+            for point in 0..POINTS {
+                let bit = if row == 0 {
+                    1
+                } else {
+                    i128::from((point >> (row - 1)) & 1 != 0)
+                };
+                generator[row * POINTS + point] = bit;
+            }
+        }
+        let codes = crate::int::IntMatrix::from_rows(6, POINTS, &generator).unwrap();
+        let basis = crate::construct::construction_a_basis(2, &codes).unwrap();
+        let g = basis.gram().unwrap();
+
+        let counted = census(&g, DEFAULT_NODE_BUDGET).unwrap();
+        assert_eq!(counted.min_norm_sq, Some(4));
+        assert_eq!(counted.kissing_number, 64);
+
+        // Radius four isolates the shortest shell: every emitted vector has
+        // squared norm exactly four.
+        let mut total = 0u64;
+        for_each_short(&g, 4, DEFAULT_NODE_BUDGET, |_, norm_sq| {
+            assert_eq!(norm_sq, 4);
+            total += 1;
+        })
+        .unwrap();
+        assert_eq!(total, 64);
+    }
+
+    /// `G_N = [[N²+1, N], [N, 1]]` is positive definite with determinant one
+    /// for every N — a skewed unimodular basis of Z². At N = 2⁴³ and radius
+    /// 2⁴¹ the first bound product `radius · weight` needs 2¹²⁷ + 2⁴¹, past
+    /// `i128`: the walk reports it explicitly, having visited no vector yet,
+    /// and the rejected work leaves the scratch reusable.
+    #[test]
+    fn skewed_family_overflow_returns_range_and_keeps_the_scratch() {
+        let n = 1i128 << 43;
+        let g = Gram::<i128>::from_rows(2, &[n * n + 1, n, n, 1]).unwrap();
+
+        let mut visited = 0u64;
+        let result = for_each_short(&g, 1i128 << 41, DEFAULT_NODE_BUDGET, |_, _| visited += 1);
+        assert!(matches!(result, Err(EnumerationError::Range(_))));
+        assert_eq!(visited, 0);
+
+        // The same buffers factor a fresh Gram afterwards.
+        let mut scratch = super::unstable::EnumerationScratch::new(2).unwrap();
+        let healthy = Gram::<i128>::from_rows(2, &[2, -1, -1, 2]).unwrap();
+        let mut reused = Vec::new();
+        scratch
+            .for_each(&healthy, 2, DEFAULT_NODE_BUDGET, |coords, norm_sq| {
+                reused.push((coords.to_vec(), norm_sq));
+            })
+            .unwrap();
+        assert_eq!(reused.len(), 6);
+    }
+
+    /// The independent oracle for small positive-definite forms: an
+    /// exhaustive coordinate-box sweep evaluated through `Gram::norm_sq`,
+    /// compared against the emitted set after sorting. The box bound
+    /// |cᵢ| ≤ isqrt(radius · (G⁻¹)ᵢᵢ) + 2 follows from Cauchy–Schwarz in
+    /// the G metric, with (G⁻¹)ᵢᵢ = adj(G)ᵢᵢ / det(G), so it provably
+    /// contains every vector the enumeration can emit.
+    #[test]
+    fn brute_force_agrees_on_small_positive_definite_forms() {
+        fn brute_force(gram: &Gram<i128>, radius: i128, bounds: &[i128]) -> Vec<(Vec<i128>, i128)> {
+            fn recurse(
+                gram: &Gram<i128>,
+                radius: i128,
+                bounds: &[i128],
+                coords: &mut Vec<i128>,
+                depth: usize,
+                out: &mut Vec<(Vec<i128>, i128)>,
+            ) {
+                if depth == gram.dim() {
+                    let norm = gram.norm_sq(coords).unwrap();
+                    if norm > 0 && norm <= radius {
+                        out.push((coords.clone(), norm));
+                    }
+                    return;
+                }
+                for value in -bounds[depth]..=bounds[depth] {
+                    coords[depth] = value;
+                    recurse(gram, radius, bounds, coords, depth + 1, out);
+                }
+            }
+            let mut out = Vec::new();
+            let mut coords = vec![0i128; gram.dim()];
+            recurse(gram, radius, bounds, &mut coords, 0, &mut out);
+            out
+        }
+
+        let cases: [(Gram<i128>, i128); 6] = [
+            (Gram::from_rows(1, &[5]).unwrap(), 6),
+            (Gram::from_rows(2, &[2, 1, 1, 2]).unwrap(), 5),
+            (Gram::from_rows(2, &[3, -2, -2, 3]).unwrap(), 6),
+            (Gram::from_rows(2, &[2, 0, 0, 3]).unwrap(), 4),
+            (
+                Gram::from_rows(3, &[2, -1, 0, -1, 2, -1, 0, -1, 2]).unwrap(),
+                6,
+            ),
+            (Gram::from_rows(3, &[1, 1, 0, 1, 3, 1, 0, 1, 2]).unwrap(), 8),
+        ];
+        for (gram, radius) in cases {
+            let determinant = gram.det().unwrap();
+            // (G⁻¹)ᵢᵢ = det(G without row and column i) / det(G).
+            let principal_minors: Vec<i128> = (0..gram.dim())
+                .map(|skip| {
+                    let m = gram.dim() - 1;
+                    if m == 0 {
+                        return 1;
+                    }
+                    let mut data = vec![0i128; m * m];
+                    let mut r = 0;
+                    for i in 0..gram.dim() {
+                        if i == skip {
+                            continue;
+                        }
+                        let mut c = 0;
+                        for j in 0..gram.dim() {
+                            if j == skip {
+                                continue;
+                            }
+                            data[r * m + c] = gram.entry(i, j);
+                            c += 1;
+                        }
+                        r += 1;
+                    }
+                    let matrix = crate::int::IntMatrix::from_rows(m, m, &data).unwrap();
+                    crate::int::det(&matrix).unwrap()
+                })
+                .collect();
+            let bounds: Vec<i128> = (0..gram.dim())
+                .map(|i| super::isqrt(radius * principal_minors[i] / determinant) + 2)
+                .collect();
+            let mut emitted = Vec::new();
+            for_each_short(&gram, radius, DEFAULT_NODE_BUDGET, |coords, norm_sq| {
+                emitted.push((coords.to_vec(), norm_sq));
+            })
+            .unwrap();
+            let mut expected = brute_force(&gram, radius, &bounds);
+            emitted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            assert_eq!(emitted, expected, "radius {radius}");
+        }
+    }
+    #[test]
+    fn partial_norm_addition_cancels_before_forming_the_denominator() {
+        let power = 1i128 << 124;
+        assert_eq!(
+            super::frac_add((1, 3 * power), (1, 5 * power)).unwrap(),
+            (1, 15 * (1i128 << 121)),
+        );
+    }
+
+    #[test]
+    fn an_overflowing_square_cancels_before_multiplication() {
+        assert_eq!(
+            super::square_over(1i128 << 100, 1i128 << 120).unwrap(),
+            (1i128 << 80, 1),
+        );
     }
 }

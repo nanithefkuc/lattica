@@ -659,7 +659,7 @@ mod tests {
             Vec::<Vec<i128>>::new()
         );
         let (v, stats) = relevant_vectors_profiled(&empty, 1 << 8).unwrap();
-        assert!(v.is_empty());
+        assert_eq!(v, Vec::<Vec<i128>>::new());
         assert_eq!(stats.masks, 0);
     }
 
