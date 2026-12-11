@@ -1,8 +1,11 @@
 name: CI
 
+# Every job drives a `just` recipe (backed by `scripts/`), plus the
+# cross-execution matrix and the strict direct-dependency check.
+
 on:
   push:
-    branches: [main]
+    branches: [main, v1]
   pull_request:
 
 env:
@@ -10,45 +13,49 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  test:
-    name: test (${{ matrix.os }}, ${{ matrix.features }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        features: ["", "--all-features", "--no-default-features"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test ${{ matrix.features }}
-
-  msrv:
-    name: msrv 1.89
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - run: cargo build --all-features
-
   lint:
-    name: fmt, clippy, doc
+    name: lint + deps + doc
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - name: rustdoc
-        run: cargo doc --all-features --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+      - run: just validate lint
+      - run: just validate deps
+      - run: just validate doc
 
-  # Ground rule: merge every dispatchable host tier and fail below 95% line
-  # coverage over the crate's own source.
+  features:
+    name: feature closure (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+      - run: just validate features
+
+  tiers:
+    name: test sweep over TIERS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+      # `SIMD_BACKEND` is downgrade-only: a green run is routing evidence,
+      # not proof that the requested tier executed.
+      - run: just test tiers
+
   coverage:
     name: coverage >=95% (llvm-cov)
     runs-on: ubuntu-latest
@@ -60,31 +67,45 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@0.9.0
-      - run: cargo llvm-cov --no-report --all-features
-      - run: cargo llvm-cov --no-report --all-features
-        env:
-          SIMD_BACKEND: v3
-      - run: cargo llvm-cov --no-report --all-features
-        env:
-          SIMD_BACKEND: scalar
-      - run: cargo llvm-cov report --summary-only
-      - run: cargo llvm-cov report --fail-under-lines 95 --lcov --output-path coverage.lcov
+      - uses: extractions/setup-just@v2
+      - run: just validate coverage-lcov
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: coverage-lcov
           path: coverage.lcov
 
+  msrv:
+    name: msrv 1.89
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+      - run: just validate msrv
+
+  package:
+    name: package contents
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install 1.89 --profile minimal
+      - uses: extractions/setup-just@v2
+      - run: just validate package
+
   deps:
     name: dependency boundary
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Ground rule: lattica is a leaf whose only allowed dependencies are
-      # simdispatch and archmage (runtime, both behind `simd`), plus criterion
-      # as the benchmark harness. The check is an allowlist over *direct*
-      # dependencies: anything outside the set fails, whatever it is called,
-      # so a renamed or newly added crate cannot slip through a denylist.
+      - uses: dtolnay/rust-toolchain@stable
+      # `just validate deps` checks the ecosystem allowlist; this job pins the
+      # exact direct set: simdispatch and archmage behind `simd`, criterion as
+      # the dev-only benchmark harness.
       - name: assert direct dependency set
         run: |
           deps=$(cargo tree --locked --all-features --target all --depth 1 --prefix none --no-dedupe \
@@ -112,9 +133,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       # Exact integer arithmetic must behave identically on every
-      # architecture. A build-only job proves nothing about that, so the
-      # acceptance tests are *executed* under emulation on every target, not
-      # merely compiled for them.
+      # architecture, so the tests execute under emulation, not just compile.
       - uses: taiki-e/setup-cross-toolchain-action@v1
         with:
           target: ${{ matrix.target }}

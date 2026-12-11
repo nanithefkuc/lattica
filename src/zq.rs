@@ -31,7 +31,7 @@
 #![allow(clippy::as_conversions)]
 use core::num::NonZeroU32;
 
-use crate::error::LatticeError;
+use crate::error::{LatticeError, RangeError};
 
 /// The ring of integers modulo `q`.
 ///
@@ -147,11 +147,10 @@ impl Zq {
     ///
     /// # Errors
     ///
-    /// [`LatticeError::BadSupport`] if the buffers differ in length.
+    /// [`LatticeError::Range`] with [`RangeError::Shape`] if the buffers differ
+    /// in length.
     pub fn reduce_slice(&self, src: &[i64], dst: &mut [u32]) -> Result<(), LatticeError> {
-        if src.len() != dst.len() {
-            return Err(LatticeError::BadSupport);
-        }
+        check_lengths(src.len(), dst.len())?;
         for (d, &s) in dst.iter_mut().zip(src) {
             *d = self.reduce_i64(s);
         }
@@ -162,15 +161,22 @@ impl Zq {
     ///
     /// # Errors
     ///
-    /// [`LatticeError::BadSupport`] if the buffers differ in length.
+    /// [`LatticeError::Range`] with [`RangeError::Shape`] if the buffers differ
+    /// in length.
     pub fn lift_slice(&self, src: &[u32], dst: &mut [i32]) -> Result<(), LatticeError> {
-        if src.len() != dst.len() {
-            return Err(LatticeError::BadSupport);
-        }
+        check_lengths(src.len(), dst.len())?;
         for (d, &s) in dst.iter_mut().zip(src) {
             *d = self.lift(s);
         }
         Ok(())
+    }
+}
+
+fn check_lengths(expected: usize, found: usize) -> Result<(), RangeError> {
+    if expected == found {
+        Ok(())
+    } else {
+        Err(RangeError::Shape { expected, found })
     }
 }
 
@@ -377,7 +383,10 @@ mod tests {
         let mut out = [0u32; 2];
         assert_eq!(
             r.reduce_slice(&[1, 2, 3], &mut out),
-            Err(LatticeError::BadSupport)
+            Err(LatticeError::Range(crate::error::RangeError::Shape {
+                expected: 3,
+                found: 2
+            }))
         );
         // The rejected call wrote nothing.
         assert_eq!(out, [0, 0]);

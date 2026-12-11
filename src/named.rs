@@ -12,9 +12,9 @@
 //! Those are properties to be *computed* — see [`crate::shortvec`] — and
 //! hardcoding them would make the acceptance tests circular.
 
-use super::basis::{Basis, Gram};
+use super::basis::{Basis, Gram, ScaledBasis};
 use super::error::{LatticeError, RangeError};
-use super::int::Int;
+use super::int::{Int, IntMatrix};
 
 /// The integer lattice `Z^n`.
 ///
@@ -166,6 +166,61 @@ pub fn e8<T: Int>() -> Result<Gram<T>, LatticeError> {
     cartan(8, &edges)
 }
 
+/// The exceptional lattice `E_6`, as its Cartan Gram matrix.
+///
+/// Bourbaki labelling: a path `1–3–4–5–6` with node 2 attached to node 4.
+/// Determinant, minimal norm, and kissing number are left to computation.
+///
+/// # Errors
+///
+/// [`LatticeError::Range`] cannot occur at this fixed dimension.
+pub fn e6<T: Int>() -> Result<Gram<T>, LatticeError> {
+    cartan(6, &[(0, 2), (2, 3), (3, 4), (4, 5), (1, 3)])
+}
+
+/// The exceptional lattice `E_7`, as its Cartan Gram matrix.
+///
+/// Bourbaki labelling: a path `1–3–4–5–6–7` with node 2 attached to node 4.
+///
+/// # Errors
+///
+/// [`LatticeError::Range`] cannot occur at this fixed dimension.
+pub fn e7<T: Int>() -> Result<Gram<T>, LatticeError> {
+    cartan(7, &[(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (1, 3)])
+}
+
+/// `D_n^+ = D_n ∪ (D_n + ½·1)`, as a scaled presentation over `sqrt(4)`.
+///
+/// The numerator is the Hermite basis of the doubled `D_n` generators
+/// together with the all-ones glue vector. Its scaled Gram matrix is
+/// integral exactly when `4 | n`; for `n ≡ 2 (mod 4)` the lattice is not
+/// integral and [`ScaledBasis::gram`] reports [`LatticeError::InvalidScale`].
+///
+/// # Errors
+///
+/// [`LatticeError::Degenerate`] unless `n` is even and at least 4;
+/// [`LatticeError::Range`] on a dimension that is too large or overflow.
+pub fn d_n_plus<T: Int>(n: usize) -> Result<ScaledBasis<T>, LatticeError> {
+    if n < 4 || !n.is_multiple_of(2) {
+        return Err(LatticeError::Degenerate);
+    }
+    check_rank(n)?;
+    let d = d_n_basis::<T>(n)?;
+    let two = T::from_i8(2);
+    let mut data = vec![T::ZERO; (n + 1) * n];
+    for i in 0..n {
+        for j in 0..n {
+            data[i * n + j] = d.as_matrix().get(i, j).try_mul(two)?;
+        }
+    }
+    for slot in &mut data[n * n..] {
+        *slot = T::ONE;
+    }
+    let (form, _) = crate::int::hnf_form(&IntMatrix::from_rows(n + 1, n, &data)?)?;
+    let numerator = Basis::from_rows(n, n, &form.as_slice()[..n * n])?;
+    ScaledBasis::new(numerator, T::from_i8(4))
+}
+
 /// A real generator matrix for `E_8`, one basis vector per row.
 ///
 /// `E_8` is the one named lattice with no integral ambient basis — half its
@@ -182,14 +237,110 @@ pub fn e8<T: Int>() -> Result<Gram<T>, LatticeError> {
 /// vector `(½, …, ½)`.
 #[must_use]
 pub fn e8_generator() -> [[f64; 8]; 8] {
-    let mut rows = [[0.0f64; 8]; 8];
-    rows[0][0] = 2.0;
-    for i in 1..7 {
-        rows[i][i] = 1.0;
-        rows[i][i - 1] = -1.0;
+    let numerators = e8_generator_numerators();
+    let mut rows = [[0.0; 8]; 8];
+    for (row, values) in rows.iter_mut().zip(numerators.as_chunks::<8>().0) {
+        for (slot, &value) in row.iter_mut().zip(values) {
+            *slot = f64::from(value) / 2.0;
+        }
     }
-    rows[7] = [0.5; 8];
     rows
+}
+
+/// Twice the legacy ambient basis, shared by its real and exact presentations.
+fn e8_generator_numerators() -> [i8; 64] {
+    let mut rows = [0; 64];
+    rows[0] = 4;
+    for i in 1..7 {
+        rows[i * 8 + i] = 2;
+        rows[i * 8 + i - 1] = -2;
+    }
+    rows[56..].fill(1);
+    rows
+}
+
+/// Numerator generator of `E_8` in the scaled presentation: twice the
+/// Bourbaki simple roots, as integers.
+///
+/// Row `i` is twice the [`e8`] simple root labelled `i` in the Bourbaki
+/// convention its Gram matrix uses: six integer difference roots, the root
+/// `2(e_6 + e_7)`, and the half-integer root `(-1,-1,-1,1,1,1,1,-1)`
+/// attached at the fork of the path. Dividing the rows by `2` gives the
+/// simple roots themselves, and [`e8_scaled`] derives exactly the [`e8`]
+/// Gram matrix from them.
+pub const E8_NUMERATORS: [i8; 64] = [
+    2, -2, 0, 0, 0, 0, 0, 0, -1, -1, -1, 1, 1, 1, 1, -1, 0, 2, -2, 0, 0, 0, 0, 0, 0, 0, 2, -2, 0,
+    0, 0, 0, 0, 0, 0, 2, -2, 0, 0, 0, 0, 0, 0, 0, 2, -2, 0, 0, 0, 0, 0, 0, 0, 2, -2, 0, 0, 0, 0, 0,
+    0, 0, 2, 2,
+];
+
+/// The `E_8` lattice as a scaled presentation: the Bourbaki simple roots
+/// doubled, over `sqrt(4)`.
+///
+/// This is the Cartan-aligned presentation: dividing the rows of
+/// [`E8_NUMERATORS`] by `2` gives the Bourbaki simple roots of [`e8`], and
+/// the derived Gram matrix is exactly [`e8`]. The f64 [`e8_generator`]
+/// presentation generates the same lattice; [`e8_generator_bridge`] carries
+/// coordinates between the two exactly.
+///
+/// # Errors
+///
+/// [`LatticeError::Range`] cannot occur at this fixed dimension, but the
+/// allocation path is shared with the checked constructors.
+pub fn e8_scaled<T: Int>() -> Result<ScaledBasis<T>, LatticeError> {
+    scaled_from_numerators(8, &E8_NUMERATORS, T::from_i8(4))
+}
+
+/// The exact unimodular bridge between the [`e8_generator`] f64
+/// presentation and the [`e8_scaled`] numerator presentation.
+///
+/// Returns the integer matrix `U` with
+///
+/// ```text
+/// U · (2 · e8_generator()) == E8_NUMERATORS
+/// ```
+///
+/// as an identity over `T`. Each row of `U` is derived by solving for one
+/// row of [`E8_NUMERATORS`] in the doubled generator rows with the exact
+/// rational solver, and the identity is then verified entry by entry before
+/// the matrix is returned. Because both matrices generate `2·E_8`, `U` is
+/// unimodular: a point `p = Σ cᵢ rᵢ` in the old presentation has numerator
+/// coordinates `d` in the new one with `Uᵀ d = c`.
+///
+/// # Errors
+///
+/// [`LatticeError::NotNested`] if the two presentations do not generate the
+/// same lattice, so no unimodular bridge exists; [`LatticeError::Range`] on
+/// a shape mismatch or an overflow.
+pub fn e8_generator_bridge<T: Int>() -> Result<IntMatrix<T>, LatticeError> {
+    let doubled_data: Vec<T> = e8_generator_numerators()
+        .into_iter()
+        .map(T::from_i8)
+        .collect();
+    let doubled = Basis::from_rows(8, 8, &doubled_data)?;
+
+    // Each numerator row is an integer combination of the doubled old rows,
+    // because both presentations generate `2·E_8`. Solve row by row with the
+    // exact solver; every row is certified by reconstructing it.
+    let map = doubled.coordinate_map()?;
+    let numerator_data = E8_NUMERATORS.map(T::from_i8);
+    let mut bridge_data = [T::ZERO; 64];
+    for i in 0..8 {
+        let coefficients = map
+            .coordinates(&numerator_data[i * 8..(i + 1) * 8])?
+            .ok_or(LatticeError::NotNested)?;
+        for (j, &value) in coefficients.iter().enumerate() {
+            bridge_data[i * 8 + j] = value;
+        }
+    }
+    let bridge = IntMatrix::from_rows(8, 8, &bridge_data)?;
+
+    // CoordinateMap verifies reconstruction; the determinant certifies that
+    // inclusion is equality rather than a proper finite-index sublattice.
+    if crate::int::det(&bridge)?.try_abs()? != T::ONE {
+        return Err(LatticeError::NotNested);
+    }
+    Ok(bridge)
 }
 
 /// The 16-dimensional Barnes–Wall lattice `BW_16`.
@@ -203,7 +354,7 @@ pub fn e8_generator() -> [[f64; 8]; 8] {
 /// The fixed generator is valid for every supported integer width. Errors are
 /// reported through the shared checked construction path.
 pub fn bw16<T: Int>() -> Result<Gram<T>, LatticeError> {
-    gram_from_scaled_generator(16, &BW16_NUMERATORS, 4)
+    bw16_scaled::<T>()?.gram()
 }
 
 /// The 24-dimensional Leech lattice `Λ_24`.
@@ -217,41 +368,50 @@ pub fn bw16<T: Int>() -> Result<Gram<T>, LatticeError> {
 /// The fixed generator is valid for every supported integer width. Errors are
 /// reported through the shared checked construction path.
 pub fn leech24<T: Int>() -> Result<Gram<T>, LatticeError> {
-    gram_from_scaled_generator(24, &LEECH24_NUMERATORS, 8)
+    leech24_scaled::<T>()?.gram()
 }
 
-fn gram_from_scaled_generator<T: Int>(
+/// The `BW_16` lattice as a scaled presentation: the published numerator
+/// generator over `sqrt(4)`.
+///
+/// The numerator is [`BW16_NUMERATORS`] unchanged — the lattice is that
+/// matrix divided by `2` — and [`bw16`] derives the Gram matrix from this
+/// presentation, so numerator and scale are preserved exactly.
+///
+/// # Errors
+///
+/// As [`bw16`].
+pub fn bw16_scaled<T: Int>() -> Result<ScaledBasis<T>, LatticeError> {
+    scaled_from_numerators(16, &BW16_NUMERATORS, T::from_i8(4))
+}
+
+/// The Leech lattice `Λ_24` as a scaled presentation: the published
+/// numerator generator over `sqrt(8)`.
+///
+/// The numerator is [`LEECH24_NUMERATORS`] unchanged — the lattice is that
+/// matrix divided by `sqrt(8)` — and [`leech24`] derives the Gram matrix
+/// from this presentation, so numerator and scale are preserved exactly.
+///
+/// # Errors
+///
+/// As [`leech24`].
+pub fn leech24_scaled<T: Int>() -> Result<ScaledBasis<T>, LatticeError> {
+    scaled_from_numerators(24, &LEECH24_NUMERATORS, T::from_i8(8))
+}
+
+/// Builds a scaled presentation from published numerator rows.
+fn scaled_from_numerators<T: Int>(
     dimension: usize,
     numerators: &[i8],
-    denominator_sq: i128,
-) -> Result<Gram<T>, LatticeError> {
+    denominator_sq: T,
+) -> Result<ScaledBasis<T>, LatticeError> {
+    check_rank(dimension)?;
     let mut data = vec![T::ZERO; dimension * dimension];
-    for i in 0..dimension {
-        for j in 0..=i {
-            let mut inner = 0i128;
-            for k in 0..dimension {
-                let product = i128::from(numerators[i * dimension + k])
-                    .checked_mul(i128::from(numerators[j * dimension + k]))
-                    .ok_or(crate::error::RangeError::Overflow {
-                        op: crate::error::Op::Mul,
-                        width_bits: 128,
-                    })?;
-                inner = inner
-                    .checked_add(product)
-                    .ok_or(crate::error::RangeError::Overflow {
-                        op: crate::error::Op::Add,
-                        width_bits: 128,
-                    })?;
-            }
-            if inner % denominator_sq != 0 {
-                return Err(LatticeError::Degenerate);
-            }
-            let value = T::narrow(inner / denominator_sq)?;
-            data[i * dimension + j] = value;
-            data[j * dimension + i] = value;
-        }
+    for (slot, &value) in data.iter_mut().zip(numerators) {
+        *slot = T::from_i8(value);
     }
-    Gram::from_rows(dimension, &data)
+    let numerator = Basis::from_rows(dimension, dimension, &data)?;
+    ScaledBasis::new(numerator, denominator_sq)
 }
 
 /// Published generator numerators of `BW_16`, one basis vector per row.
@@ -336,11 +496,12 @@ fn path_edges(n: usize) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        a_n, a_n_basis, bw16, cartan, d_n, d_n_basis, e8, e8_generator, gram_from_scaled_generator,
-        leech24, zn, zn_basis,
+        a_n, a_n_basis, bw16, bw16_scaled, cartan, d_n, d_n_basis, e8, e8_generator,
+        e8_generator_bridge, e8_scaled, leech24, leech24_scaled, zn, zn_basis,
     };
-    use crate::basis::Gram;
+    use crate::basis::{Basis, Gram, ScaledBasis};
     use crate::error::LatticeError;
+    use crate::int::IntMatrix;
 
     #[test]
     fn degenerate_parameters_are_rejected() {
@@ -476,10 +637,84 @@ mod tests {
 
     #[test]
     fn scaled_and_cartan_constructors_reject_invalid_internal_geometry() {
+        // A scale that does not divide the numerator Gram is rejected, not
+        // rounded: the scaled presentation would not be an integral lattice.
+        let numerator = Basis::from_rows(1, 1, &[1i64]).unwrap();
         assert_eq!(
-            gram_from_scaled_generator::<i64>(1, &[1], 2),
-            Err(LatticeError::Degenerate)
+            ScaledBasis::new(numerator, 2).unwrap().gram(),
+            Err(LatticeError::InvalidScale)
         );
         assert_eq!(cartan::<i64>(2, &[(0, 0)]), Err(LatticeError::Degenerate));
+    }
+
+    #[test]
+    fn scaled_presentations_preserve_the_published_numerators_and_scale() {
+        let barnes_wall = bw16_scaled::<i64>().unwrap();
+        assert_eq!(barnes_wall.denominator_sq(), 4);
+        let mut expected = vec![0i64; 16 * 16];
+        for (slot, value) in expected.iter_mut().zip(super::BW16_NUMERATORS) {
+            *slot = i64::from(value);
+        }
+        assert_eq!(
+            barnes_wall.numerator().as_matrix(),
+            &IntMatrix::from_rows(16, 16, &expected).unwrap()
+        );
+        assert_eq!(barnes_wall.gram().unwrap(), bw16::<i64>().unwrap());
+
+        let leech = leech24_scaled::<i64>().unwrap();
+        assert_eq!(leech.denominator_sq(), 8);
+        let mut expected = vec![0i64; 24 * 24];
+        for (slot, value) in expected.iter_mut().zip(super::LEECH24_NUMERATORS) {
+            *slot = i64::from(value);
+        }
+        assert_eq!(
+            leech.numerator().as_matrix(),
+            &IntMatrix::from_rows(24, 24, &expected).unwrap()
+        );
+        assert_eq!(leech.gram().unwrap(), leech24::<i64>().unwrap());
+    }
+
+    #[test]
+    fn the_e8_scaled_presentation_is_the_bourbaki_cartan_matrix() {
+        // Two independent routes to the same Gram: the scaled presentation
+        // derives it from the doubled Bourbaki simple roots; `e8` writes the
+        // Cartan matrix from the Dynkin diagram.
+        let scaled = e8_scaled::<i64>().unwrap();
+        assert_eq!(scaled.denominator_sq(), 4);
+        assert_eq!(scaled.gram().unwrap(), e8::<i64>().unwrap());
+    }
+
+    #[test]
+    fn the_e8_generator_bridge_is_unimodular_and_exact() {
+        let bridge = e8_generator_bridge::<i64>().unwrap();
+        // Unimodular: |det| = 1.
+        assert_eq!(bridge.det().unwrap().abs(), 1);
+
+        // The defining congruence, recomputed here from the untouched f64
+        // generator: U · (2 · e8_generator()) == E8_NUMERATORS.
+        let generator = e8_generator();
+        let mut doubled = vec![0i64; 64];
+        for i in 0..8 {
+            for j in 0..8 {
+                let scaled = generator[i][j] * 2.0;
+                assert!((scaled - scaled.round()).abs() < 1e-12);
+                #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+                {
+                    doubled[i * 8 + j] = scaled as i64;
+                }
+            }
+        }
+        let product = bridge
+            .mul(&IntMatrix::from_rows(8, 8, &doubled).unwrap())
+            .unwrap();
+        let mut numerators = vec![0i64; 64];
+        for (slot, value) in numerators.iter_mut().zip(super::E8_NUMERATORS) {
+            *slot = i64::from(value);
+        }
+        for i in 0..8 {
+            for j in 0..8 {
+                assert_eq!(product.get(i, j), numerators[i * 8 + j], "({i}, {j})");
+            }
+        }
     }
 }

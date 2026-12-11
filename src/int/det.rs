@@ -1,25 +1,41 @@
-//! Exact determinant by fraction-free Gaussian elimination.
+//! Exact determinants by fraction-free elimination with certified modular recovery.
 
-use super::{Int, IntMatrix};
+use super::{Int, IntMatrix, ff_update};
 use crate::error::RangeError;
+
+mod modular;
 
 /// The exact determinant of a square integer matrix.
 ///
 /// Uses Bareiss's multistep integer-preserving elimination. Every division in
 /// the inner loop is exact by Sylvester's determinant identity — the quotient
-/// is itself a minor of the original matrix — so the whole computation stays in
-/// the integers with no rational intermediates and no growth beyond the minors
-/// themselves.
+/// is itself a minor of the original matrix — so the computation stays in the
+/// integers with no rational intermediates, and the stored entries never grow
+/// beyond the minors themselves. The pre-division operands `a * b` and
+/// `c * d` of each update are products of two minors, so they can exceed the
+/// entry width even when the quotient fits; they are evaluated at a wider
+/// transient, and an overflow there names that transient width.
+///
+/// If a fraction-free update overflows, a bounded modular recovery first
+/// extracts row gcds and computes an integer Hadamard bound for the remaining
+/// determinant. CRT reconstruction returns a value only after its modulus
+/// exceeds twice that bound. All reconstruction arithmetic fits native
+/// `u128`; restoring row factors and narrowing the signed answer are checked
+/// separately. Failure to certify within this budget preserves the original
+/// overflow. No arbitrary-precision arithmetic is used.
 ///
 /// The determinant of the empty matrix is `1`, the empty product.
 ///
 /// # Errors
 ///
 /// - [`RangeError::Shape`] if the matrix is not square.
-/// - [`RangeError::Overflow`] if an intermediate exceeds the element width.
-///   Intermediates are minors of the input, so this depends on entry magnitude
-///   as much as on dimension. Widen `T` or reduce the basis first; there is no
-///   arbitrary-precision fallback by design.
+/// - [`RangeError::Overflow`] if an intermediate exceeds its width budget: the
+///   stored entries and the final determinant are minors of the input and
+///   report the element width, while the pre-division operands of each update
+///   report the transient width. Either way this depends on entry magnitude
+///   as much as on dimension. Modular recovery can remove a transient limit,
+///   but a loose Hadamard bound or oversized reconstruction still reports a
+///   range error even when the determinant itself fits.
 ///
 /// # Examples
 ///
@@ -65,6 +81,17 @@ pub fn det<T: Int>(a: &IntMatrix<T>) -> Result<T, RangeError> {
         return Ok(determinant);
     }
 
+    match bareiss(a) {
+        Err(error @ RangeError::Overflow { .. }) => match modular::recover(a)? {
+            Some(value) => Ok(value),
+            None => Err(error),
+        },
+        result => result,
+    }
+}
+
+fn bareiss<T: Int>(a: &IntMatrix<T>) -> Result<T, RangeError> {
+    let n = a.rows();
     let mut m: Vec<T> = a.as_slice().to_vec();
     let mut negated = false;
     let mut prev = T::ONE;
@@ -89,10 +116,7 @@ pub fn det<T: Int>(a: &IntMatrix<T>) -> Result<T, RangeError> {
                 continue;
             }
             for j in k + 1..n {
-                let cross = m[i * n + j]
-                    .try_mul(pivot)?
-                    .try_sub(leading.try_mul(m[k * n + j])?)?;
-                m[i * n + j] = cross.try_div_exact(prev)?;
+                m[i * n + j] = ff_update(m[i * n + j], pivot, leading, m[k * n + j], prev)?;
             }
             m[i * n + k] = T::ZERO;
         }
@@ -203,19 +227,29 @@ fn fraction_free_adjugate<T: Int>(a: &IntMatrix<T>) -> Result<Option<IntMatrix<T
             let leading = left.get(row, k);
             for column in 0..n {
                 if column != k {
-                    let value = left
-                        .get(row, column)
-                        .try_mul(pivot)?
-                        .try_sub(leading.try_mul(left.get(k, column))?)?
-                        .try_div_exact(previous)?;
-                    left.set(row, column, value);
+                    left.set(
+                        row,
+                        column,
+                        ff_update(
+                            left.get(row, column),
+                            pivot,
+                            leading,
+                            left.get(k, column),
+                            previous,
+                        )?,
+                    );
                 }
-                let value = right
-                    .get(row, column)
-                    .try_mul(pivot)?
-                    .try_sub(leading.try_mul(right.get(k, column))?)?
-                    .try_div_exact(previous)?;
-                right.set(row, column, value);
+                right.set(
+                    row,
+                    column,
+                    ff_update(
+                        right.get(row, column),
+                        pivot,
+                        leading,
+                        right.get(k, column),
+                        previous,
+                    )?,
+                );
             }
             left.set(row, k, T::ZERO);
         }
@@ -260,7 +294,7 @@ fn adjugate_cofactors<T: Int>(a: &IntMatrix<T>) -> Result<IntMatrix<T>, RangeErr
 #[cfg(test)]
 mod tests {
     use super::{adjugate, det};
-    use crate::error::RangeError;
+    use crate::error::{Op, RangeError};
     use crate::int::IntMatrix;
 
     #[test]
@@ -341,5 +375,31 @@ mod tests {
         let (adj, path) = adjugate_profiled(&singular).unwrap();
         assert_eq!(adj, adjugate(&singular).unwrap());
         assert_eq!(path, AdjugatePath::Cofactors);
+    }
+
+    #[test]
+    fn representable_determinant_with_predivision_operands_above_the_width() {
+        // det = 2^64 - (2^64 - 1) = 1, but each Bareiss product is 2^64,
+        // above i64::MAX: only the companion-width transient decides it.
+        let p = 1i64 << 32;
+        let m = IntMatrix::<i64>::from_rows(2, 2, &[p, p - 1, p + 1, p]).unwrap();
+        assert_eq!(det(&m).unwrap(), 1);
+
+        // The same shape at i32 width, where the transient is i64.
+        let p = 1i32 << 16;
+        let m = IntMatrix::<i32>::from_rows(2, 2, &[p, p - 1, p + 1, p]).unwrap();
+        assert_eq!(det(&m).unwrap(), 1);
+
+        // i128 has no wider transient: the product 2^128 is reported, not
+        // decided.
+        let p = 1i128 << 64;
+        let m = IntMatrix::<i128>::from_rows(2, 2, &[p, p - 1, p + 1, p]).unwrap();
+        assert_eq!(
+            det(&m),
+            Err(RangeError::Overflow {
+                op: Op::Mul,
+                width_bits: 128
+            })
+        );
     }
 }

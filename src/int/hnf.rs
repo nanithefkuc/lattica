@@ -1,7 +1,7 @@
 //! Row-style Hermite Normal Form with a retained unimodular transform.
 
 use super::{Int, IntMatrix, det, div_nearest};
-use crate::error::{RangeError, ReduceError};
+use crate::error::{Op, RangeError, ReduceError};
 
 /// A Hermite Normal Form together with the transform that produced it.
 ///
@@ -199,7 +199,8 @@ fn smallest_nonzero<T: Int>(
 /// determinant.
 ///
 /// Returns `h` only — there is no transform on this path, which is the whole
-/// point.
+/// point. The elimination is shared with [`hnf_mod_exponent`]: the
+/// determinant is the modulus the augmentation can always supply.
 ///
 /// # Why this exists next to [`hnf`]
 ///
@@ -271,18 +272,126 @@ pub fn hnf_mod_det<T: Int>(a: &IntMatrix<T>) -> Result<IntMatrix<T>, ReduceError
         work.set(dim + i, i, modulus);
     }
 
-    for col in 0..dim {
+    modular_eliminate(&mut work, modulus, dim).map_err(|error| match error {
+        // A zero column would contradict `d * e_col` being in the row space:
+        // the same tripwire the inline loop used to carry, reported here as
+        // the singular case it stands for.
+        RangeError::InexactDivision => ReduceError::Singular,
+        other => ReduceError::from(other),
+    })?;
+
+    IntMatrix::<T>::from_rows(dim, dim, &work.as_slice()[..dim * dim]).map_err(ReduceError::from)
+}
+
+/// Hermite Normal Form of the row space augmented by `exponent * I`,
+/// computed modulo `exponent`.
+///
+/// The result is the square upper-triangular Hermite form of
+/// `rowspan([a; exponent * I])` — the integer row space of `a` with
+/// `exponent * Z^n` added — as an `n`-by-`n` matrix where `n` is the number
+/// of columns of `a`. Like [`hnf_mod_det`], this path drops the transform and
+/// reduces every intermediate entry modulo the exponent: the appended rows put
+/// `exponent * e_j` in the row space, which licenses that reduction at every
+/// step and keeps entries in `[0, exponent)` and intermediates below
+/// `exponent²`, independent of the generator count.
+///
+/// # Augmentation semantics
+///
+/// The augmented row space is generally *larger* than `rowspan(a)`: it equals
+/// it exactly when `exponent * Z^n` is contained in `rowspan(a)`, that is,
+/// when every row of `exponent * I` is an integer combination of the rows of
+/// `a`. The augmentation is not free. A caller who needs the Hermite form of
+/// `rowspan(a)` alone must supply an exponent whose lattice sits inside it —
+/// for square nonsingular `a`, `|det a|` does, and then this function and
+/// [`hnf_mod_det`] return the same form.
+///
+/// # Errors
+///
+/// - [`RangeError::Overflow`] with [`Op::Div`] if `exponent` is not positive:
+///   the reduction takes representatives in `[0, exponent)`, a residue system
+///   that exists only for a positive modulus, so a non-positive exponent is
+///   reported as the division overflow the reduction would raise.
+/// - [`RangeError::Dimension`] if the stacked generator matrix exceeds the
+///   maximum dimension.
+/// - [`RangeError::Overflow`] if an intermediate exceeds the element width;
+///   intermediates are bounded by `exponent²`, a far weaker requirement than
+///   [`hnf`]'s.
+/// - [`RangeError::InexactDivision`] is unreachable on valid input: it marks
+///   the internal-invariant violation of a column going empty despite the
+///   augmentation rows, which would mean `exponent * Z^n` was not in the row
+///   space after all.
+///
+/// # Examples
+///
+/// ```
+/// use lattica::int::{IntMatrix, hnf_mod_exponent};
+///
+/// // 2Z^2 augmented by 3Z^2 is all of Z^2: coordinatewise gcd(2, 3) = 1.
+/// let a = IntMatrix::<i64>::from_rows(2, 2, &[2, 0, 0, 2])?;
+/// assert_eq!(hnf_mod_exponent(&a, 3)?, IntMatrix::identity(2)?);
+/// # Ok::<(), lattica::RangeError>(())
+/// ```
+pub fn hnf_mod_exponent<T: Int>(a: &IntMatrix<T>, exponent: T) -> Result<IntMatrix<T>, RangeError> {
+    if exponent <= T::ZERO {
+        return Err(RangeError::Overflow {
+            op: Op::Div,
+            width_bits: T::WIDTH_BITS,
+        });
+    }
+
+    let rows = a.rows();
+    let cols = a.cols();
+    let mut work = IntMatrix::<T>::zeros(rows + cols, cols)?;
+    for i in 0..rows {
+        for j in 0..cols {
+            work.set(i, j, reduce_mod(a.get(i, j), exponent)?);
+        }
+    }
+    // The augmentation rows carry `exponent` itself, not `exponent mod
+    // exponent`: they are precisely the generators being added.
+    for i in 0..cols {
+        work.set(rows + i, i, exponent);
+    }
+
+    modular_eliminate(&mut work, exponent, cols)?;
+
+    IntMatrix::<T>::from_rows(cols, cols, &work.as_slice()[..cols * cols])
+}
+
+/// The shared modular elimination behind [`hnf_mod_det`] and
+/// [`hnf_mod_exponent`].
+///
+/// `work` holds the stacked generators, with the first `pivots` columns driven
+/// to upper-triangular form. Every entry is expected to sit in `[0, modulus)`
+/// except the appended `modulus * I` rows, which carry `modulus` itself. Each
+/// pass of a column swaps the column's smallest nonzero entry up to the pivot
+/// row, reduces every entry below it to a remainder modulo the pivot, and
+/// re-normalizes the whole row into `[0, modulus)`. That normalization
+/// subtracts a multiple of `modulus` from single entries and preserves the
+/// row space exactly, because `modulus * e_j` is in it — that is what the
+/// augmentation rows supply.
+///
+/// Rows `pivots..` end zero, so the leading `pivots`-by-`pivots` block is the
+/// complete form. A column going entirely empty contradicts
+/// `modulus * e_col` being in the row space and is reported as
+/// [`RangeError::InexactDivision`], the crate's internal-invariant violation;
+/// each entry point translates it into its own error vocabulary.
+fn modular_eliminate<T: Int>(
+    work: &mut IntMatrix<T>,
+    modulus: T,
+    pivots: usize,
+) -> Result<(), RangeError> {
+    let total = work.rows();
+    for col in 0..pivots {
         loop {
-            let Some(smallest) = smallest_nonzero(&work, col, 2 * dim, col)? else {
-                // Unreachable while `d·e_col` is in the lattice; a zero column
-                // would mean the determinant lied.
-                return Err(ReduceError::Singular);
+            let Some(smallest) = smallest_nonzero(work, col, total, col)? else {
+                return Err(RangeError::InexactDivision);
             };
             work.swap_rows(col, smallest);
 
             let pivot = work.get(col, col);
             let mut cleared = true;
-            for i in col + 1..2 * dim {
+            for i in col + 1..total {
                 let entry = work.get(i, col);
                 if entry.is_zero() {
                     continue;
@@ -291,7 +400,7 @@ pub fn hnf_mod_det<T: Int>(a: &IntMatrix<T>) -> Result<IntMatrix<T>, ReduceError
                 // the remainder descends in `[0, pivot)`.
                 let q = entry.try_div_trunc(pivot)?;
                 work.row_sub_mul(i, col, q)?;
-                reduce_row_mod(&mut work, i, modulus)?;
+                reduce_row_mod(work, i, modulus)?;
                 if !work.get(i, col).is_zero() {
                     cleared = false;
                 }
@@ -309,17 +418,10 @@ pub fn hnf_mod_det<T: Int>(a: &IntMatrix<T>) -> Result<IntMatrix<T>, ReduceError
             }
             let q = entry.try_div_floor(pivot)?;
             work.row_sub_mul(i, col, q)?;
-            reduce_row_mod(&mut work, i, modulus)?;
+            reduce_row_mod(work, i, modulus)?;
         }
     }
-
-    let mut h = IntMatrix::<T>::zeros(dim, dim).map_err(ReduceError::from)?;
-    for i in 0..dim {
-        for j in 0..dim {
-            h.set(i, j, work.get(i, j));
-        }
-    }
-    Ok(h)
+    Ok(())
 }
 
 /// The representative of `v` modulo `d` in `[0, d)`.
@@ -341,8 +443,9 @@ fn reduce_row_mod<T: Int>(m: &mut IntMatrix<T>, row: usize, d: T) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::hnf;
-    use crate::int::IntMatrix;
+    use super::{Int, hnf, hnf_form, hnf_mod_det, hnf_mod_exponent};
+    use crate::error::{Op, RangeError, ReduceError};
+    use crate::int::{IntMatrix, MAX_DIM};
 
     #[test]
     fn identity_is_its_own_hermite_form() {
@@ -379,5 +482,120 @@ mod tests {
         // Pivots are (0,0) = 1 and (1,1) = 5; 17 reduces to 17 mod 5 = 2.
         assert_eq!(r.h.row(0), &[1, 2]);
         assert_eq!(r.h.row(1), &[0, 5]);
+    }
+
+    /// The explicit stack `[a; m * I]` that the modular functions build
+    /// internally.
+    fn stack_modulus<T: Int>(a: &IntMatrix<T>, m: T) -> IntMatrix<T> {
+        let n = a.cols();
+        let mut stacked = IntMatrix::zeros(a.rows() + n, n).unwrap();
+        for i in 0..a.rows() {
+            for j in 0..n {
+                stacked.set(i, j, a.get(i, j));
+            }
+        }
+        for i in 0..n {
+            stacked.set(a.rows() + i, i, m);
+        }
+        stacked
+    }
+
+    /// The leading `n`-by-`n` block of a stacked form.
+    fn top_square<T: Int>(m: &IntMatrix<T>, n: usize) -> IntMatrix<T> {
+        IntMatrix::from_rows(n, n, &m.as_slice()[..n * n]).unwrap()
+    }
+
+    #[test]
+    fn modular_exponent_agrees_with_the_euclidean_form_of_the_same_stack() {
+        // Rectangular, zero-row, composite-exponent, negative-entry, and
+        // non-dividing inputs, each checked against the independent Euclidean
+        // reduction of the explicit stack.
+        let cases: Vec<(IntMatrix<i64>, i64)> = vec![
+            (IntMatrix::from_rows(1, 2, &[3, 1]).unwrap(), 2),
+            (IntMatrix::from_rows(2, 3, &[1, 2, 3, 4, 5, 6]).unwrap(), 5),
+            (IntMatrix::from_rows(0, 3, &[]).unwrap(), 4),
+            (IntMatrix::from_rows(3, 1, &[2, 4, 6]).unwrap(), 3),
+            (IntMatrix::from_rows(2, 2, &[3, 0, 0, 3]).unwrap(), 6),
+            (IntMatrix::from_rows(2, 2, &[-4, 5, 2, -3]).unwrap(), 5),
+            (IntMatrix::from_rows(1, 3, &[4, 6, 8]).unwrap(), 7),
+            (
+                IntMatrix::from_rows(4, 2, &[1, 0, 0, 1, 1, 1, 2, -1]).unwrap(),
+                4,
+            ),
+        ];
+        for (a, m) in cases {
+            let modular = hnf_mod_exponent(&a, m).unwrap();
+            let (form, rank) = hnf_form(&stack_modulus(&a, m)).unwrap();
+            assert_eq!(rank, a.cols(), "stack must have full rank");
+            assert_eq!(
+                modular,
+                top_square(&form, a.cols()),
+                "a = {:?}",
+                a.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn modular_exponent_augments_instead_of_preserving_the_row_space() {
+        // The augmented row space coincides with rowspan(a) only when
+        // exponent * Z^n sits inside it; otherwise the augmentation strictly
+        // enlarges the lattice.
+        let a = IntMatrix::<i64>::from_rows(1, 2, &[3, 1]).unwrap();
+        // rowspan(a) = Z(3, 1), whose Hermite form is [[3, 1]].
+        assert_eq!(
+            hnf(&a).unwrap().h,
+            IntMatrix::from_rows(1, 2, &[3, 1]).unwrap()
+        );
+        // Augmenting by 2Z^2 adds (1, 1) = (3, 1) - (2, 0).
+        assert_eq!(
+            hnf_mod_exponent(&a, 2).unwrap(),
+            IntMatrix::from_rows(2, 2, &[1, 1, 0, 2]).unwrap()
+        );
+        // 2Z^2 + 3Z^2 = Z^2: the augmentation collapses to the full lattice.
+        let scaled = IntMatrix::<i64>::from_rows(2, 2, &[2, 0, 0, 2]).unwrap();
+        assert_eq!(
+            hnf_mod_exponent(&scaled, 3).unwrap(),
+            IntMatrix::identity(2).unwrap()
+        );
+    }
+
+    #[test]
+    fn modular_exponent_rejects_a_non_positive_exponent() {
+        let a = IntMatrix::<i64>::from_rows(1, 2, &[3, 1]).unwrap();
+        let overflow = RangeError::Overflow {
+            op: Op::Div,
+            width_bits: 64,
+        };
+        assert_eq!(hnf_mod_exponent(&a, 0), Err(overflow));
+        assert_eq!(hnf_mod_exponent(&a, -1), Err(overflow));
+    }
+
+    #[test]
+    fn modular_exponent_rejects_a_stack_beyond_the_maximum_dimension() {
+        // 1024 generator rows plus the identity rows exceed MAX_DIM.
+        let a = IntMatrix::<i64>::zeros(MAX_DIM, 1).unwrap();
+        assert_eq!(
+            hnf_mod_exponent(&a, 2),
+            Err(RangeError::Dimension {
+                requested: MAX_DIM + 1,
+                max: MAX_DIM
+            })
+        );
+    }
+
+    #[test]
+    fn modular_det_and_modular_exponent_agree_at_the_determinant() {
+        // For square nonsingular a, |det a| is exactly the modulus that makes
+        // the augmentation redundant, so the two entry points must coincide.
+        let a = IntMatrix::<i64>::from_rows(2, 2, &[1, 1, 1, -1]).unwrap();
+        let modulus = a.det().unwrap().abs();
+        assert_eq!(
+            hnf_mod_det(&a).unwrap(),
+            hnf_mod_exponent(&a, modulus).unwrap()
+        );
+        // The singular case stays singular on the determinant path only.
+        let singular = IntMatrix::<i64>::from_rows(3, 3, &[1, 2, 3, 4, 5, 6, 5, 7, 9]).unwrap();
+        assert_eq!(hnf_mod_det(&singular), Err(ReduceError::Singular));
     }
 }

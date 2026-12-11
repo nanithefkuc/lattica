@@ -21,6 +21,12 @@
 //! sounds: the certificate a caller checks would then differ from the one the
 //! algorithm enforced.
 //!
+//! That comparison is evaluated at a width companion one step above `T`, so
+//! the δ-scaled products of minors do not constrain the lattice to the element
+//! width: with `δ = 99/100` and `T = i64` the test stays exact for leading
+//! minors up to roughly `2^60`, and the exact bound derives from the reduced
+//! δ components and the actual minors.
+//!
 //! # Exact incremental state
 //!
 //! Reduction is per-code setup, but it still keeps the symmetric Gram matrix
@@ -35,7 +41,7 @@
 #![allow(clippy::as_conversions)]
 
 use crate::basis::{Basis, Gram};
-use crate::error::{LatticeError, RangeError, ReduceError};
+use crate::error::{LatticeError, Op, RangeError, ReduceError};
 use crate::gso::Gso;
 use crate::int::{Int, IntMatrix, div_nearest, gcd};
 
@@ -66,14 +72,14 @@ impl Delta {
     ///
     /// # Errors
     ///
-    /// [`LatticeError::Degenerate`] unless `1/4 < δ < 1`. Below `1/4` the
+    /// [`LatticeError::InvalidDelta`] unless `1/4 < δ < 1`. Below `1/4` the
     /// algorithm proves nothing; at `1` it need not terminate.
     pub const fn new(numerator: u32, denominator: u32) -> Result<Self, LatticeError> {
         if denominator == 0
             || numerator >= denominator
             || 4 * (numerator as u64) <= denominator as u64
         {
-            return Err(LatticeError::Degenerate);
+            return Err(LatticeError::InvalidDelta);
         }
         Ok(Self {
             numerator,
@@ -124,7 +130,8 @@ impl<T: Int> Reduced<T> {
 /// # Errors
 ///
 /// [`ReduceError::NotFullRank`] if the input is not positive definite,
-/// [`ReduceError::Range`] if an intermediate exceeds the element width, and
+/// [`ReduceError::Range`] if stored state exceeds `T` or an update or predicate
+/// exceeds its checked companion width (see [`crate::int`]), and
 /// [`ReduceError::BudgetExhausted`] if the step budget runs out. The input is
 /// never modified.
 ///
@@ -490,30 +497,92 @@ pub fn is_reduced<T: Int>(gram: &Gram<T>, delta: Delta) -> Result<bool, ReduceEr
     Ok(true)
 }
 
-/// `δ·d[k]² ≤ d[k+1]·d[k-1] + λ[k][k-1]²`, with `δ` cleared.
-fn lovasz_holds<T: Int>(gso: &Gso<T>, k: usize, delta: Delta) -> Result<bool, RangeError> {
-    let lambda = gso.lambda(k, k - 1);
-    let right = gso
-        .minor(k + 1)
-        .try_mul(gso.minor(k - 1))?
-        .try_add(lambda.try_mul(lambda)?)?;
-    let left = gso.minor(k).try_mul(gso.minor(k))?;
-    let scaled_left = left.try_mul(T::from_i8(1).try_mul(narrow(delta.numerator)?)?)?;
-    let scaled_right = right.try_mul(narrow(delta.denominator)?)?;
-    Ok(scaled_left <= scaled_right)
+/// The δ components reduced by their gcd, for predicate arithmetic only.
+///
+/// The stored components are left untouched: `Delta` equality and `new`
+/// operate on the raw values. The reduction only shrinks the factors the
+/// cleared-denominator products carry.
+fn reduced_delta(delta: Delta) -> Result<(i64, i64), RangeError> {
+    let numerator = i64::from(delta.numerator);
+    let denominator = i64::from(delta.denominator);
+    let g = gcd(numerator, denominator)?;
+    Ok((numerator / g, denominator / g))
 }
 
-fn narrow<T: Int>(v: u32) -> Result<T, RangeError> {
-    T::narrow(i128::from(v))
+// Width companion for the exact predicates. The Lovász and deep-insertion
+// tests compare δ-scaled products of minors; formed in `T` they overflow long
+// before the lattice itself is out of range, so every product is evaluated at
+// one width step above `T` — `i64` for `i32`, `i128` for `i64` and `i128` —
+// with checked arithmetic. Overflow is an explicit [`RangeError::Overflow`]
+// naming the companion width, never an approximate decision. `i128` has no
+// wider transient, so for it the checked `i128` arithmetic is the whole
+// budget.
+
+/// Verifies a widened predicate value fits `T`'s width companion.
+fn fits_companion<T: Int>(value: i128, op: Op) -> Result<i128, RangeError> {
+    if T::WIDTH_BITS == 32 && (value < i128::from(i64::MIN) || value > i128::from(i64::MAX)) {
+        return Err(RangeError::Overflow { op, width_bits: 64 });
+    }
+    Ok(value)
+}
+
+/// Checked product of two widened predicate factors at `T`'s companion width.
+fn companion_mul<T: Int>(a: i128, b: i128) -> Result<i128, RangeError> {
+    let product = a.checked_mul(b).ok_or(RangeError::Overflow {
+        op: Op::Mul,
+        width_bits: 128,
+    })?;
+    fits_companion::<T>(product, Op::Mul)
+}
+
+/// Checked sum of two widened predicate values at `T`'s companion width.
+fn companion_add<T: Int>(a: i128, b: i128) -> Result<i128, RangeError> {
+    let sum = a.checked_add(b).ok_or(RangeError::Overflow {
+        op: Op::Add,
+        width_bits: 128,
+    })?;
+    fits_companion::<T>(sum, Op::Add)
+}
+
+/// Checked product of three widened predicate factors, each intermediate
+/// verified at `T`'s companion width.
+fn companion_mul3<T: Int>(a: i128, b: i128, c: i128) -> Result<i128, RangeError> {
+    companion_mul::<T>(companion_mul::<T>(a, b)?, c)
+}
+
+/// `δ·d[k]² ≤ d[k+1]·d[k-1] + λ[k][k-1]²`, with `δ` cleared and every product
+/// evaluated at `T`'s width companion.
+///
+/// The δ components are reduced by their gcd first, which only shrinks the
+/// factors. With `δ = 99/100` and `T = i64` the companion is `i128`: the test
+/// is exact while the δ-scaled products stay inside `i128`, which holds for
+/// leading minors up to roughly `2^60`. The exact bound derives from the
+/// reduced δ components and the actual minors; past it the test reports
+/// [`RangeError::Overflow`] rather than deciding approximately.
+fn lovasz_holds<T: Int>(gso: &Gso<T>, k: usize, delta: Delta) -> Result<bool, RangeError> {
+    let (delta_num, delta_den) = reduced_delta(delta)?;
+    let current = gso.minor(k).widen();
+    let next = gso.minor(k + 1).widen();
+    let previous = gso.minor(k - 1).widen();
+    let lambda = gso.lambda(k, k - 1).widen();
+
+    let left = companion_mul3::<T>(i128::from(delta_num), current, current)?;
+    let right = companion_add::<T>(
+        companion_mul::<T>(next, previous)?,
+        companion_mul::<T>(lambda, lambda)?,
+    )?;
+    let scaled_right = companion_mul::<T>(i128::from(delta_den), right)?;
+    Ok(left <= scaled_right)
 }
 
 /// Iteration ceiling for the reduction loops.
 ///
-/// LLL terminates by a potential argument, so this should never fire. It exists
-/// because a *bug* in the descent must surface as an error rather than as a
-/// hang, and because invariant I6 asks every search in this crate to be
-/// bounded. It cost nothing to add and caught a wrong deep-insertion condition
-/// during development.
+/// The potential argument bounds the iterations of a correct descent, but the
+/// bound grows with dimension and entry magnitude, so reaching this ceiling is
+/// not by itself proof of a defect: it says the search exceeded its budget,
+/// not why. The ceiling exists so a stuck or pathologically large search fails
+/// as [`ReduceError::BudgetExhausted`] instead of hanging, and so every search
+/// in this crate is bounded.
 const BUDGET: u64 = 1 << 22;
 
 fn guard(steps: &mut u64, budget: u64) -> Result<(), ReduceError> {
@@ -817,6 +886,7 @@ fn deep_insertion_point<T: Int, O: ReductionObserver>(
     delta: Delta,
     observer: &mut O,
 ) -> Result<Option<usize>, RangeError> {
+    let (delta_num, delta_den) = reduced_delta(delta)?;
     let mut scale = gso.minor(k).try_mul(gso.minor(k + 1))?;
     let last = gso.minor(k + 1);
     let mut sum = last.try_mul(last)?;
@@ -853,12 +923,12 @@ fn deep_insertion_point<T: Int, O: ReductionObserver>(
         scale = next_scale;
         observer.deep_denominator(denominator, scale);
         observer.deep_predicate_term(scale_rescaled, 1 + u64::from(scale_rescaled));
-        let left = narrow::<T>(delta.denominator)?
-            .try_mul(gso.minor(i))?
-            .try_mul(sum)?;
-        let right = narrow::<T>(delta.numerator)?
-            .try_mul(gso.minor(i + 1))?
-            .try_mul(scale)?;
+        let left = companion_mul3::<T>(i128::from(delta_den), gso.minor(i).widen(), sum.widen())?;
+        let right = companion_mul3::<T>(
+            i128::from(delta_num),
+            gso.minor(i + 1).widen(),
+            scale.widen(),
+        )?;
         if left < right {
             target = Some(i);
         }
@@ -871,7 +941,7 @@ mod tests {
     use super::unstable::{ReductionWorkspace, lll_deep_profiled, lll_profiled};
     use super::{
         Delta, State, Unobserved, deep_insertion_point, div_nearest, gauss, is_reduced, lll,
-        lll_deep, narrow,
+        lll_deep,
     };
     use crate::basis::{Basis, Gram};
     use crate::error::{LatticeError, RangeError};
@@ -882,10 +952,10 @@ mod tests {
     #[test]
     fn delta_must_lie_strictly_between_a_quarter_and_one() {
         assert!(Delta::new(1, 2).is_ok());
-        assert_eq!(Delta::new(1, 4), Err(LatticeError::Degenerate));
-        assert_eq!(Delta::new(1, 1), Err(LatticeError::Degenerate));
-        assert_eq!(Delta::new(5, 4), Err(LatticeError::Degenerate));
-        assert_eq!(Delta::new(1, 0), Err(LatticeError::Degenerate));
+        assert_eq!(Delta::new(1, 4), Err(LatticeError::InvalidDelta));
+        assert_eq!(Delta::new(1, 1), Err(LatticeError::InvalidDelta));
+        assert_eq!(Delta::new(5, 4), Err(LatticeError::InvalidDelta));
+        assert_eq!(Delta::new(1, 0), Err(LatticeError::InvalidDelta));
         assert!((Delta::LLL.value() - 0.75).abs() < 1e-15);
     }
 
@@ -1038,10 +1108,10 @@ mod tests {
             sum = sum.try_add(numerator.try_mul(numerator)?.try_mul(weight)?)?;
             scale = next_scale;
 
-            let left = narrow::<T>(delta.denominator)?
+            let left = T::narrow(i128::from(delta.denominator))?
                 .try_mul(gso.minor(i))?
                 .try_mul(sum)?;
-            let right = narrow::<T>(delta.numerator)?
+            let right = T::narrow(i128::from(delta.numerator))?
                 .try_mul(gso.minor(i + 1))?
                 .try_mul(scale)?;
             if left < right {
@@ -1248,5 +1318,19 @@ mod tests {
         rejected_calls_leave_the_workspace_reusable::<i32>();
         rejected_calls_leave_the_workspace_reusable::<i64>();
         rejected_calls_leave_the_workspace_reusable::<i128>();
+    }
+
+    #[test]
+    fn lovasz_predicate_decides_large_minors_through_the_companion() {
+        // G = [[p, p - 1], [p - 1, p]] with p = 2^32: the refactor forms
+        // p * p = 2^64, above i64::MAX, and the Lovász test forms d_1^2 =
+        // p^2 and (p - 1)^2 likewise. The element-width arithmetic could not
+        // decide any of them; the i128 companion decides the whole pipeline.
+        let p = 1i64 << 32;
+        let gram = Gram::<i64>::from_rows(2, &[p, p - 1, p - 1, p]).unwrap();
+        let reduced = lll(&gram, Delta::LLL).unwrap();
+        assert!(is_reduced(&reduced.gram, Delta::LLL).unwrap());
+        assert_eq!(reduced.gram.det().unwrap(), gram.det().unwrap());
+        assert_eq!(reduced.transform.det().unwrap().abs(), 1);
     }
 }
