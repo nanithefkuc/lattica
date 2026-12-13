@@ -69,6 +69,11 @@ float_cmp = "warn"
 # Release codegen a profiler can attribute: opt-level 3 with full debug info
 # and no symbol stripping. Frame pointers come from RUSTFLAGS in
 # `just bench profile`, since they are not a Cargo profile key.
+[profile.test]
+opt-level = 1
+lto = "off"
+debug = "line-tables-only"
+
 [profile.profiling]
 inherits = "release"
 debug = "full"
