@@ -9,8 +9,6 @@
 //! the code under test. `Cell` with a `const` initializer keeps the counting
 //! path itself allocation-free, so it cannot recurse into the allocator.
 
-#![allow(unsafe_code)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -20,31 +18,46 @@ thread_local! {
 
 struct Counting;
 
-// SAFETY: every method forwards to `System` unchanged; the only addition is a
-// thread-local increment that performs no allocation of its own.
+#[allow(unsafe_code)]
+// SINCE: Counting delegates every allocation primitive to System unchanged, using a
+// const-initialized thread-local Cell via try_with that performs no allocation itself.
+// THUS: GlobalAlloc delegation preserves pointer validity, layout alignment, and
+// non-reentrant, non-unwinding accounting.
 unsafe impl GlobalAlloc for Counting {
+    #[allow(unsafe_code)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         bump();
+        // SINCE: layout satisfies GlobalAlloc preconditions (nonzero size / valid align).
+        // THUS: forwarding unchanged to System preserves safety.
         unsafe { System.alloc(layout) }
     }
 
+    #[allow(unsafe_code)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SINCE: ptr and layout came from this allocator (`System`).
+        // THUS: forwarding unchanged to System.dealloc preserves safety.
         unsafe { System.dealloc(ptr, layout) }
     }
 
+    #[allow(unsafe_code)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         bump();
+        // SINCE: ptr, layout, and new_size satisfy GlobalAlloc::realloc preconditions.
+        // THUS: forwarding unchanged to System.realloc preserves safety.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
+    #[allow(unsafe_code)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         bump();
+        // SINCE: layout satisfies GlobalAlloc preconditions.
+        // THUS: forwarding unchanged to System.alloc_zeroed preserves safety.
         unsafe { System.alloc_zeroed(layout) }
     }
 }
 
 fn bump() {
-    let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
+    let _ = ALLOCATIONS.try_with(|c| c.set(c.get().saturating_add(1)));
 }
 
 #[global_allocator]
@@ -121,4 +134,43 @@ fn materializing_enumerations_allocate_as_promised() {
         assert!(census(&gram, 1 << 20).unwrap().min_norm_sq.is_some());
     });
     assert!(census_allocations > 0, "cold exact census did not allocate");
+}
+
+#[test]
+fn steady_state_coordinate_map_allocates_nothing() {
+    use lattica::Basis;
+    use lattica::error::{LatticeError, RangeError};
+
+    let basis = Basis::<i64>::from_rows(2, 3, &[2, 0, 1, 0, 2, 1]).unwrap();
+    let map = basis.coordinate_map().unwrap();
+    let mut scratch = [0i64; 2];
+
+    // Warm up cleanly before measuring.
+    assert_eq!(
+        map.coordinates_in(&[2, 2, 2], &mut scratch).unwrap(),
+        Some([1, 1].as_slice())
+    );
+    assert_eq!(map.coordinates_in(&[1, 1, 1], &mut scratch).unwrap(), None);
+
+    let allocs = allocations_during(|| {
+        for _ in 0..100 {
+            assert_eq!(
+                map.coordinates_in(&[4, -2, 1], &mut scratch).unwrap(),
+                Some([2, -1].as_slice())
+            );
+            assert_eq!(map.coordinates_in(&[2, 2, 1], &mut scratch).unwrap(), None);
+            assert_eq!(map.coordinates_in(&[1, 1, 1], &mut scratch).unwrap(), None);
+            assert_eq!(
+                map.coordinates_in(&[1, 2], &mut scratch),
+                Err(LatticeError::Range(RangeError::Shape {
+                    expected: 3,
+                    found: 2,
+                }))
+            );
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "warm CoordinateMap::coordinates_in allocated {allocs} times"
+    );
 }

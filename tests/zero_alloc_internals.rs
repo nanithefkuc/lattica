@@ -4,8 +4,6 @@
 //! exist so repeated same-dimension callers stop paying per-call setup. This
 //! measures those prepared paths directly against their one-shot oracles.
 
-#![allow(unsafe_code)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -15,31 +13,46 @@ thread_local! {
 
 struct Counting;
 
-// SAFETY: every method forwards to `System` unchanged; the only addition is a
-// thread-local increment that performs no allocation of its own.
+#[allow(unsafe_code)]
+// SINCE: Counting delegates every allocation primitive to System unchanged, using a
+// const-initialized thread-local Cell via try_with that performs no allocation itself.
+// THUS: GlobalAlloc delegation preserves pointer validity, layout alignment, and
+// non-reentrant, non-unwinding accounting.
 unsafe impl GlobalAlloc for Counting {
+    #[allow(unsafe_code)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         bump();
+        // SINCE: layout satisfies GlobalAlloc preconditions (nonzero size / valid align).
+        // THUS: forwarding unchanged to System preserves safety.
         unsafe { System.alloc(layout) }
     }
 
+    #[allow(unsafe_code)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SINCE: ptr and layout came from this allocator (`System`).
+        // THUS: forwarding unchanged to System.dealloc preserves safety.
         unsafe { System.dealloc(ptr, layout) }
     }
 
+    #[allow(unsafe_code)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         bump();
+        // SINCE: ptr, layout, and new_size satisfy GlobalAlloc::realloc preconditions.
+        // THUS: forwarding unchanged to System.realloc preserves safety.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
+    #[allow(unsafe_code)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         bump();
+        // SINCE: layout satisfies GlobalAlloc preconditions.
+        // THUS: forwarding unchanged to System.alloc_zeroed preserves safety.
         unsafe { System.alloc_zeroed(layout) }
     }
 }
 
 fn bump() {
-    let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
+    let _ = ALLOCATIONS.try_with(|c| c.set(c.get().saturating_add(1)));
 }
 
 #[global_allocator]
