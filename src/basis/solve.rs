@@ -293,6 +293,70 @@ impl<T: Int> CoordinateMap<T> {
         })
     }
 
+    /// Dimension of the ambient space this map expects.
+    #[must_use]
+    pub const fn ambient_dim(&self) -> usize {
+        self.basis.ambient_dim()
+    }
+
+    /// Number of basis rows (the coordinate slice length this map produces).
+    #[must_use]
+    pub fn rank(&self) -> usize {
+        self.pivots.len()
+    }
+
+    /// Computes integer coordinates into caller-owned `scratch`, returning
+    /// `Ok(true)` iff `point` lies in the lattice with certified reconstruction.
+    fn solve_into(&self, point: &[T], scratch: &mut [T]) -> Result<bool, LatticeError> {
+        let ambient = self.basis.ambient_dim();
+        if point.len() != ambient {
+            return Err(RangeError::Shape {
+                expected: ambient,
+                found: point.len(),
+            }
+            .into());
+        }
+        let rank = self.pivots.len();
+        if scratch.len() != rank {
+            return Err(RangeError::Shape {
+                expected: rank,
+                found: scratch.len(),
+            }
+            .into());
+        }
+        // Pivot coordinates of `point` in the reduced rows: the pivot columns
+        // of the reduced basis form an identity, so each pivot coordinate is
+        // read straight off `point`.
+        for (column, slot) in scratch.iter_mut().enumerate() {
+            let mut accumulated = Rat::zero();
+            for row in 0..rank {
+                let value = Rat::from_int(point[self.pivots[row]]);
+                accumulated = accumulated.add(self.transform[row][column].mul(value)?)?;
+            }
+            let Some(value) = accumulated.to_int() else {
+                return Ok(false);
+            };
+            *slot = value;
+        }
+        // The reconstruction certificate against the original basis.
+        let rows = self.basis.as_matrix();
+        for (k, &expected) in point.iter().enumerate() {
+            let mut reconstructed = 0i128;
+            for (j, &coefficient) in scratch.iter().enumerate() {
+                if coefficient.is_zero() {
+                    continue;
+                }
+                reconstructed =
+                    reconstructed.try_add(coefficient.widen().try_mul(rows.get(j, k).widen())?)?;
+            }
+            if reconstructed != expected.widen() {
+                // Outside the span of the rows.
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The integer coordinates of `point` in the rows of the basis.
     ///
     /// Returns `Ok(None)` for a point that is not a lattice point: either its
@@ -316,39 +380,40 @@ impl<T: Int> CoordinateMap<T> {
             }
             .into());
         }
-        let rank = self.pivots.len();
-        // Pivot coordinates of `point` in the reduced rows: the pivot columns
-        // of the reduced basis form an identity, so each pivot coordinate is
-        // read straight off `point`.
-        let mut integers = Vec::with_capacity(rank);
-        for column in 0..rank {
-            let mut accumulated = Rat::zero();
-            for row in 0..rank {
-                let value = Rat::from_int(point[self.pivots[row]]);
-                accumulated = accumulated.add(self.transform[row][column].mul(value)?)?;
-            }
-            let Some(value) = accumulated.to_int() else {
-                return Ok(None);
-            };
-            integers.push(value);
+        let mut integers = vec![T::ZERO; self.pivots.len()];
+        if self.solve_into(point, &mut integers)? {
+            Ok(Some(integers))
+        } else {
+            Ok(None)
         }
-        // The reconstruction certificate against the original basis.
-        let rows = self.basis.as_matrix();
-        for (k, &expected) in point.iter().enumerate() {
-            let mut reconstructed = 0i128;
-            for (j, &coefficient) in integers.iter().enumerate() {
-                if coefficient.is_zero() {
-                    continue;
-                }
-                reconstructed =
-                    reconstructed.try_add(coefficient.widen().try_mul(rows.get(j, k).widen())?)?;
-            }
-            if reconstructed != expected.widen() {
-                // Outside the span of the rows.
-                return Ok(None);
-            }
+    }
+
+    /// Computes integer coordinates of `point` into caller-owned `scratch` with
+    /// zero heap allocation after preparation.
+    ///
+    /// Returns `Ok(Some(coords))` referencing the certified coordinates inside
+    /// `scratch` when `point` lies in the lattice, or `Ok(None)` when `point` is
+    /// non-integral or outside the row span.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::Range`] with [`RangeError::Shape`] if `point.len()` is
+    /// not [`ambient_dim`](Self::ambient_dim) or `scratch.len()` is not
+    /// [`rank`](Self::rank) — shape errors leave `scratch` untouched.
+    /// [`LatticeError::Range`] with [`RangeError::Overflow`] if an exact
+    /// intermediate or reconstruction check overflows; `scratch` contents are
+    /// unspecified after `Ok(None)` or an arithmetic error, while the map stays
+    /// reusable.
+    pub fn coordinates_in<'a>(
+        &self,
+        point: &[T],
+        scratch: &'a mut [T],
+    ) -> Result<Option<&'a [T]>, LatticeError> {
+        if self.solve_into(point, scratch)? {
+            Ok(Some(scratch))
+        } else {
+            Ok(None)
         }
-        Ok(Some(integers))
     }
 
     /// Whether `point` is a lattice point of the basis.
@@ -562,5 +627,113 @@ mod tests {
             unimodular_inverse(&rectangular),
             Err(LatticeError::Range(RangeError::Shape { .. }))
         ));
+    }
+
+    #[test]
+    fn coordinates_in_matches_coordinates_and_preserves_shape_errors() {
+        let rect = Basis::<i64>::from_rows(2, 3, &[2, 0, 1, 0, 2, 1]).unwrap();
+        let rect_map = rect.coordinate_map().unwrap();
+        assert_eq!(rect_map.ambient_dim(), 3);
+        assert_eq!(rect_map.rank(), 2);
+
+        let mut scratch = [99i64; 2];
+        assert_eq!(
+            rect_map.coordinates_in(&[2, 2, 2], &mut scratch),
+            Ok(Some([1, 1].as_slice()))
+        );
+        assert_eq!(scratch, [1, 1]);
+        assert_eq!(rect_map.coordinates_in(&[2, 2, 1], &mut scratch), Ok(None));
+        assert_eq!(rect_map.coordinates_in(&[1, 1, 1], &mut scratch), Ok(None));
+        // Scratch stays reusable after `Ok(None)`.
+        assert_eq!(
+            rect_map.coordinates_in(&[4, -2, 1], &mut scratch),
+            Ok(Some([2, -1].as_slice()))
+        );
+        assert_eq!(
+            rect_map.coordinates(&[4, -2, 1]).unwrap().as_deref(),
+            Some([2, -1].as_slice())
+        );
+
+        // Shape rejections on both `point` and `scratch` leave `scratch` untouched.
+        let mut guarded = [77i64; 2];
+        assert_eq!(
+            rect_map.coordinates_in(&[1, 2], &mut guarded),
+            Err(LatticeError::Range(RangeError::Shape {
+                expected: 3,
+                found: 2,
+            }))
+        );
+        assert_eq!(guarded, [77, 77]);
+
+        let mut short = [55i64; 1];
+        assert_eq!(
+            rect_map.coordinates_in(&[2, 2, 2], &mut short),
+            Err(LatticeError::Range(RangeError::Shape {
+                expected: 2,
+                found: 1,
+            }))
+        );
+        assert_eq!(short, [55]);
+
+        // Zero-row basis supports only zero-length scratch.
+        let zero = Basis::<i64>::from_rows(0, 3, &[]).unwrap();
+        let zero_map = zero.coordinate_map().unwrap();
+        assert_eq!(zero_map.ambient_dim(), 3);
+        assert_eq!(zero_map.rank(), 0);
+        let mut empty = [];
+        assert_eq!(
+            zero_map.coordinates_in(&[0, 0, 0], &mut empty),
+            Ok(Some([].as_slice()))
+        );
+        assert_eq!(zero_map.coordinates_in(&[0, 1, 0], &mut empty), Ok(None));
+        let mut wrong_empty = [88i64; 1];
+        assert_eq!(
+            zero_map.coordinates_in(&[0, 0, 0], &mut wrong_empty),
+            Err(LatticeError::Range(RangeError::Shape {
+                expected: 0,
+                found: 1,
+            }))
+        );
+        assert_eq!(wrong_empty, [88]);
+    }
+
+    #[test]
+    fn coordinates_in_reports_rational_and_reconstruction_overflows() {
+        // Rational solve overflow: `U = [[1, -1], [0, 1]]` applied to `[i64::MIN, 0]`
+        // negates `i64::MIN` in column 1.
+        let unit_upper = Basis::<i64>::from_rows(2, 2, &[1, 1, 0, 1]).unwrap();
+        let map = unit_upper.coordinate_map().unwrap();
+        let mut scratch = [0i64; 2];
+        assert!(matches!(
+            map.coordinates_in(&[i64::MIN, 0], &mut scratch),
+            Err(LatticeError::Range(RangeError::Overflow {
+                op: Op::Mul,
+                ..
+            }))
+        ));
+        // Still reusable after arithmetic failure: [3, 1] = 3*[1, 1] - 2*[0, 1].
+        assert_eq!(
+            map.coordinates_in(&[3, 1], &mut scratch),
+            Ok(Some([3, -2].as_slice()))
+        );
+
+        // Reconstruction overflow: `1 x 2` basis `[1, 2^126]` has `transform = [[1]]`,
+        // so `coordinates_in` resolves coordinate `[4]` without overflow, then catches
+        // `4 * 2^126` overflowing `i128` during reconstruction certification.
+        let big = 1i128 << 126;
+        let wide = Basis::<i128>::from_rows(1, 2, &[1, big]).unwrap();
+        let wide_map = wide.coordinate_map().unwrap();
+        let mut wide_scratch = [0i128; 1];
+        assert!(matches!(
+            wide_map.coordinates_in(&[4, 0], &mut wide_scratch),
+            Err(LatticeError::Range(RangeError::Overflow {
+                op: Op::Mul,
+                ..
+            }))
+        ));
+        assert_eq!(
+            wide_map.coordinates_in(&[1, big], &mut wide_scratch),
+            Ok(Some([1].as_slice()))
+        );
     }
 }
