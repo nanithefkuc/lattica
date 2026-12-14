@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## [1.2.0] - 2026-12-14
+
+### Added
+
+- Allocation-free coordinate recovery on `CoordinateMap`:
+  `CoordinateMap::coordinates_in` writes certified integer coordinates into
+  caller-provided scratch without allocating after preparation, and
+  `CoordinateMap::{ambient_dim, rank}` expose the prepared map geometry.
+
+### Changed
+
+- Hardened the test-only counting global allocators in `tests/zero_alloc.rs`
+  and `tests/zero_alloc_internals.rs` to per-item `#[allow(unsafe_code)]` with
+  `SINCE–THUS` safety proofs and saturating counters, tracked in `UNSAFE.md`.
+
 ## [1.1.0] - 2026-12-11
 
 ### Added

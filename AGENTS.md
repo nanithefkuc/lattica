@@ -6,6 +6,7 @@ and examples live in `README.md`; this file does not repeat them.
 
 - **Public measurements:** `BENCHMARKS.md`
 - **Release notes and migration:** `CHANGELOG.md`
+- **Unsafe residue ledger:** `UNSAFE.md`
 - **Branch model & release flow:** `CONTRIBUTING.md` (branch → `v1` → `main`)
 
 ---
