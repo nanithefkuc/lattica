@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- Relaxed dependency requirements in `Cargo.toml` from exact (`=`) pins to SemVer caret floors and migrated x86 SIMD kernels to `#[archmage::attune]`.
+
 ## [1.2.0] - 2026-12-14
 
 ### Added
