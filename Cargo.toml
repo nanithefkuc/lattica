@@ -31,10 +31,10 @@ simd = ["dep:archmage", "dep:simdispatch"]
 internals = []
 
 [dependencies]
-# Exact pins: `simdispatch` owns the tier ladder, and Cargo admits one
-# `archmage` 0.9.x per build, so both move with the simdispatch release.
-archmage = { version = "=0.9.33", optional = true }
-simdispatch = { version = "=0.2.1", optional = true }
+# Caret floors (U4): `simdispatch` owns the tier ladder and Cargo unifies one
+# compatible `archmage` 0.9.x per build.
+archmage = { version = "0.9.33", optional = true }
+simdispatch = { version = "0.2.1", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
