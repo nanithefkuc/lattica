@@ -3,7 +3,7 @@ use archmage::prelude::*;
 /// Four independent vectors per SIMD register. There is deliberately no FMA:
 /// separate multiply and add preserve the scalar operation sequence.
 #[allow(clippy::used_underscore_binding)]
-#[arcane(import_intrinsics)]
+#[attune(wrap, import_intrinsics)]
 pub fn transform_batch_soa_avx2(
     _token: X64V3Token,
     matrix: &[f64],
@@ -61,7 +61,7 @@ macro_rules! fixed_24_kernel {
         // unused.
         #[allow(dead_code)]
         #[allow(clippy::used_underscore_binding)]
-        #[arcane(import_intrinsics)]
+        #[attune(wrap, import_intrinsics)]
         pub fn $name(
             _token: X64V3Token,
             matrix: &[f64],
@@ -133,7 +133,7 @@ macro_rules! fixed_16_kernel {
         /// Fixed-geometry 16-column `SoA` kernel; see the family comment
         /// above for the exactness argument.
         #[allow(clippy::used_underscore_binding)]
-        #[arcane(import_intrinsics)]
+        #[attune(wrap, import_intrinsics)]
         pub fn $name(
             _token: X64V3Token,
             matrix: &[f64],
