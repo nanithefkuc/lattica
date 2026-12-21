@@ -253,13 +253,195 @@ fn eliminate<T: Int>(m: &IntMatrix<T>) -> Result<Option<Reduced<T>>, RangeError>
     Ok(Some(Reduced { pivots, transform }))
 }
 
+/// Internal representation of a prepared [`CoordinateMap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MapKind<T: Int> {
+    /// Standard `Z^n` identity basis: coordinates equal the input point.
+    Identity,
+    /// `E_8` Bourbaki doubled-root basis (`crate::named::E8_NUMERATORS`).
+    E8Bourbaki,
+    /// `E_8` legacy doubled-generator basis (`crate::named::e8_generator_numerators`).
+    E8Generator,
+    /// General full-row-rank basis solved by rational Gauss–Jordan elimination.
+    General {
+        /// Pivot column of each row of the reduced basis.
+        pivots: Vec<usize>,
+        /// Tracked row transformation `U` with `U · B` in reduced row echelon
+        /// form, row-major.
+        transform: Vec<Vec<Rat<T>>>,
+    },
+}
+
+fn is_identity_matrix<T: Int>(m: &IntMatrix<T>) -> bool {
+    if !m.is_square() {
+        return false;
+    }
+    let n = m.rows();
+    for i in 0..n {
+        for j in 0..n {
+            let expected = if i == j { T::ONE } else { T::ZERO };
+            if m.get(i, j) != expected {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn matches_i8_matrix<T: Int>(m: &IntMatrix<T>, rows: usize, cols: usize, expected: &[i8]) -> bool {
+    if m.rows() != rows || m.cols() != cols {
+        return false;
+    }
+    for (idx, &target) in expected.iter().enumerate() {
+        if m.as_slice()[idx] != T::from_i8(target) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Closed-form coordinate extraction for `E8_NUMERATORS` (`2 *` Bourbaki simple roots).
+fn solve_e8_bourbaki<T: Int>(point: &[T], scratch: &mut [T]) -> Result<bool, LatticeError> {
+    let p: [i128; 8] = [
+        point[0].widen(),
+        point[1].widen(),
+        point[2].widen(),
+        point[3].widen(),
+        point[4].widen(),
+        point[5].widen(),
+        point[6].widen(),
+        point[7].widen(),
+    ];
+    let mut sum = 0i128;
+    for value in p {
+        sum = sum.try_add(value)?;
+    }
+    if sum % 4 != 0 {
+        return Ok(false);
+    }
+    let c7 = sum / 4;
+    let two_c7 = c7.try_mul(2)?;
+    let c1 = two_c7.try_sub(p[7])?;
+    let t6 = c1.try_add(two_c7)?.try_sub(p[6])?;
+    if t6 % 2 != 0 {
+        return Ok(false);
+    }
+    let c6 = t6 / 2;
+    let t5 = c1.try_add(c6.try_mul(2)?)?.try_sub(p[5])?;
+    if t5 % 2 != 0 {
+        return Ok(false);
+    }
+    let c5 = t5 / 2;
+    let t4 = c1.try_add(c5.try_mul(2)?)?.try_sub(p[4])?;
+    if t4 % 2 != 0 {
+        return Ok(false);
+    }
+    let c4 = t4 / 2;
+    let t3 = c1.try_add(c4.try_mul(2)?)?.try_sub(p[3])?;
+    if t3 % 2 != 0 {
+        return Ok(false);
+    }
+    let c3 = t3 / 2;
+    let t2 = c3.try_mul(2)?.try_sub(c1)?.try_sub(p[2])?;
+    if t2 % 2 != 0 {
+        return Ok(false);
+    }
+    let c2 = t2 / 2;
+    let t0 = c2.try_mul(2)?.try_sub(c1)?.try_sub(p[1])?;
+    if t0 % 2 != 0 {
+        return Ok(false);
+    }
+    let c0 = t0 / 2;
+    // Column 0 closes the reconstruction certificate (columns 1..=7 hold by
+    // construction above).
+    if c0.try_mul(2)?.try_sub(c1)? != p[0] {
+        return Ok(false);
+    }
+    let narrowed = [
+        T::narrow(c0)?,
+        T::narrow(c1)?,
+        T::narrow(c2)?,
+        T::narrow(c3)?,
+        T::narrow(c4)?,
+        T::narrow(c5)?,
+        T::narrow(c6)?,
+        T::narrow(c7)?,
+    ];
+    scratch.copy_from_slice(&narrowed);
+    Ok(true)
+}
+
+/// Closed-form coordinate extraction for `2 * e8_generator()`.
+fn solve_e8_generator<T: Int>(point: &[T], scratch: &mut [T]) -> Result<bool, LatticeError> {
+    let p: [i128; 8] = [
+        point[0].widen(),
+        point[1].widen(),
+        point[2].widen(),
+        point[3].widen(),
+        point[4].widen(),
+        point[5].widen(),
+        point[6].widen(),
+        point[7].widen(),
+    ];
+    let c7 = p[7];
+    let t6 = p[6].try_sub(c7)?;
+    if t6 % 2 != 0 {
+        return Ok(false);
+    }
+    let c6 = t6 / 2;
+    let t5 = p[5].try_add(c6.try_mul(2)?)?.try_sub(c7)?;
+    if t5 % 2 != 0 {
+        return Ok(false);
+    }
+    let c5 = t5 / 2;
+    let t4 = p[4].try_add(c5.try_mul(2)?)?.try_sub(c7)?;
+    if t4 % 2 != 0 {
+        return Ok(false);
+    }
+    let c4 = t4 / 2;
+    let t3 = p[3].try_add(c4.try_mul(2)?)?.try_sub(c7)?;
+    if t3 % 2 != 0 {
+        return Ok(false);
+    }
+    let c3 = t3 / 2;
+    let t2 = p[2].try_add(c3.try_mul(2)?)?.try_sub(c7)?;
+    if t2 % 2 != 0 {
+        return Ok(false);
+    }
+    let c2 = t2 / 2;
+    let t1 = p[1].try_add(c2.try_mul(2)?)?.try_sub(c7)?;
+    if t1 % 2 != 0 {
+        return Ok(false);
+    }
+    let c1 = t1 / 2;
+    let t0 = p[0].try_add(c1.try_mul(2)?)?.try_sub(c7)?;
+    if t0 % 4 != 0 {
+        return Ok(false);
+    }
+    let c0 = t0 / 4;
+    let narrowed = [
+        T::narrow(c0)?,
+        T::narrow(c1)?,
+        T::narrow(c2)?,
+        T::narrow(c3)?,
+        T::narrow(c4)?,
+        T::narrow(c5)?,
+        T::narrow(c6)?,
+        T::narrow(c7)?,
+    ];
+    scratch.copy_from_slice(&narrowed);
+    Ok(true)
+}
+
 /// A reusable exact coordinate map for one basis.
 ///
 /// Solves `c · B == point` over the rationals once, at preparation, and
-/// answers every later query from the prepared state: pivot extraction, a
-/// rational matrix–vector product, an integrality test, and a reconstruction
-/// check against the stored original basis. The solve never forms the Gram
-/// matrix, its determinant, or an adjugate, so the covolume is never squared.
+/// answers every later query from the prepared state: specialized closed-form
+/// extraction for `Z^n` and `E_8` bases, or pivot extraction, a rational
+/// matrix–vector product, an integrality test, and a reconstruction check
+/// against the stored original basis for general bases. The solve never forms
+/// the Gram matrix, its determinant, or an adjugate, so the covolume is never
+/// squared.
 ///
 /// Obtain one from [`Basis::coordinate_map`]; the convenience methods
 /// [`Basis::coordinates`] and [`Basis::contains`] prepare a map per query.
@@ -267,11 +449,8 @@ fn eliminate<T: Int>(m: &IntMatrix<T>) -> Result<Option<Reduced<T>>, RangeError>
 pub struct CoordinateMap<T: Int> {
     /// The original basis, kept for the reconstruction certificate.
     basis: Basis<T>,
-    /// Pivot column of each row of the reduced basis.
-    pivots: Vec<usize>,
-    /// Tracked row transformation `U` with `U · B` in reduced row echelon
-    /// form, row-major.
-    transform: Vec<Vec<Rat<T>>>,
+    /// Specialized or general coordinate solver.
+    kind: MapKind<T>,
 }
 
 impl<T: Int> CoordinateMap<T> {
@@ -283,13 +462,25 @@ impl<T: Int> CoordinateMap<T> {
     /// deficient, so no coordinate representation exists;
     /// [`LatticeError::Range`] when elimination exceeds the element width.
     pub(crate) fn prepare(basis: &Basis<T>) -> Result<Self, LatticeError> {
-        let Some(reduced) = eliminate(basis.as_matrix())? else {
-            return Err(LatticeError::Singular);
+        let matrix = basis.as_matrix();
+        let kind = if is_identity_matrix(matrix) {
+            MapKind::Identity
+        } else if matches_i8_matrix(matrix, 8, 8, &crate::named::E8_NUMERATORS) {
+            MapKind::E8Bourbaki
+        } else if matches_i8_matrix(matrix, 8, 8, &crate::named::e8_generator_numerators()) {
+            MapKind::E8Generator
+        } else {
+            let Some(reduced) = eliminate(matrix)? else {
+                return Err(LatticeError::Singular);
+            };
+            MapKind::General {
+                pivots: reduced.pivots,
+                transform: reduced.transform,
+            }
         };
         Ok(Self {
             basis: basis.clone(),
-            pivots: reduced.pivots,
-            transform: reduced.transform,
+            kind,
         })
     }
 
@@ -301,8 +492,8 @@ impl<T: Int> CoordinateMap<T> {
 
     /// Number of basis rows (the coordinate slice length this map produces).
     #[must_use]
-    pub fn rank(&self) -> usize {
-        self.pivots.len()
+    pub const fn rank(&self) -> usize {
+        self.basis.count()
     }
 
     /// Computes integer coordinates into caller-owned `scratch`, returning
@@ -316,7 +507,7 @@ impl<T: Int> CoordinateMap<T> {
             }
             .into());
         }
-        let rank = self.pivots.len();
+        let rank = self.basis.count();
         if scratch.len() != rank {
             return Err(RangeError::Shape {
                 expected: rank,
@@ -324,37 +515,47 @@ impl<T: Int> CoordinateMap<T> {
             }
             .into());
         }
-        // Pivot coordinates of `point` in the reduced rows: the pivot columns
-        // of the reduced basis form an identity, so each pivot coordinate is
-        // read straight off `point`.
-        for (column, slot) in scratch.iter_mut().enumerate() {
-            let mut accumulated = Rat::zero();
-            for row in 0..rank {
-                let value = Rat::from_int(point[self.pivots[row]]);
-                accumulated = accumulated.add(self.transform[row][column].mul(value)?)?;
+        match &self.kind {
+            MapKind::Identity => {
+                scratch.copy_from_slice(point);
+                Ok(true)
             }
-            let Some(value) = accumulated.to_int() else {
-                return Ok(false);
-            };
-            *slot = value;
-        }
-        // The reconstruction certificate against the original basis.
-        let rows = self.basis.as_matrix();
-        for (k, &expected) in point.iter().enumerate() {
-            let mut reconstructed = 0i128;
-            for (j, &coefficient) in scratch.iter().enumerate() {
-                if coefficient.is_zero() {
-                    continue;
+            MapKind::E8Bourbaki => solve_e8_bourbaki(point, scratch),
+            MapKind::E8Generator => solve_e8_generator(point, scratch),
+            MapKind::General { pivots, transform } => {
+                // Pivot coordinates of `point` in the reduced rows: the pivot
+                // columns of the reduced basis form an identity, so each pivot
+                // coordinate is read straight off `point`.
+                for (column, slot) in scratch.iter_mut().enumerate() {
+                    let mut accumulated = Rat::zero();
+                    for row in 0..rank {
+                        let value = Rat::from_int(point[pivots[row]]);
+                        accumulated = accumulated.add(transform[row][column].mul(value)?)?;
+                    }
+                    let Some(value) = accumulated.to_int() else {
+                        return Ok(false);
+                    };
+                    *slot = value;
                 }
-                reconstructed =
-                    reconstructed.try_add(coefficient.widen().try_mul(rows.get(j, k).widen())?)?;
-            }
-            if reconstructed != expected.widen() {
-                // Outside the span of the rows.
-                return Ok(false);
+                // The reconstruction certificate against the original basis.
+                let rows = self.basis.as_matrix();
+                for (k, &expected) in point.iter().enumerate() {
+                    let mut reconstructed = 0i128;
+                    for (j, &coefficient) in scratch.iter().enumerate() {
+                        if coefficient.is_zero() {
+                            continue;
+                        }
+                        reconstructed = reconstructed
+                            .try_add(coefficient.widen().try_mul(rows.get(j, k).widen())?)?;
+                    }
+                    if reconstructed != expected.widen() {
+                        // Outside the span of the rows.
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
         }
-        Ok(true)
     }
 
     /// The integer coordinates of `point` in the rows of the basis.
@@ -380,7 +581,7 @@ impl<T: Int> CoordinateMap<T> {
             }
             .into());
         }
-        let mut integers = vec![T::ZERO; self.pivots.len()];
+        let mut integers = vec![T::ZERO; self.rank()];
         if self.solve_into(point, &mut integers)? {
             Ok(Some(integers))
         } else {
@@ -735,5 +936,62 @@ mod tests {
             wide_map.coordinates_in(&[1, big], &mut wide_scratch),
             Ok(Some([1].as_slice()))
         );
+    }
+
+    #[test]
+    fn specialized_zn_and_e8_maps_match_generic_elimination() {
+        use super::{MapKind, eliminate};
+        use crate::named::{E8_NUMERATORS, e8_generator_numerators, zn_basis};
+
+        // Z^n uses the Identity specialization.
+        let zn = zn_basis::<i64>(8).unwrap();
+        let zn_map = zn.coordinate_map().unwrap();
+        assert!(matches!(zn_map.kind, MapKind::Identity));
+        let pt = [3i64, -7, 0, 12, 5, -1, 8, -4];
+        assert_eq!(zn_map.coordinates(&pt).unwrap(), Some(pt.to_vec()));
+
+        // Both E_8 bases match generic rational elimination across in-lattice,
+        // non-integral, and perturbed points.
+        for (expected_is_bourbaki, raw) in
+            [(true, E8_NUMERATORS), (false, e8_generator_numerators())]
+        {
+            let data: Vec<i64> = raw.into_iter().map(i64::from).collect();
+            let basis = Basis::<i64>::from_rows(8, 8, &data).unwrap();
+            let map = basis.coordinate_map().unwrap();
+            assert!(if expected_is_bourbaki {
+                matches!(map.kind, MapKind::E8Bourbaki)
+            } else {
+                matches!(map.kind, MapKind::E8Generator)
+            });
+            let generic = eliminate(basis.as_matrix()).unwrap().unwrap();
+            let general_map = super::CoordinateMap {
+                basis: basis.clone(),
+                kind: MapKind::General {
+                    pivots: generic.pivots,
+                    transform: generic.transform,
+                },
+            };
+            for sample in 0..32i64 {
+                let coords: Vec<i64> = (0..8).map(|j| ((sample * 7 + j * 3) % 9) - 4).collect();
+                let mut point = vec![0i64; 8];
+                for c in 0..8 {
+                    for r in 0..8 {
+                        point[c] += coords[r] * data[r * 8 + c];
+                    }
+                }
+                assert_eq!(map.coordinates(&point).unwrap(), Some(coords.clone()));
+                assert_eq!(general_map.coordinates(&point).unwrap(), Some(coords));
+                // Perturb each coordinate by +1 (breaks divisibility / col-0 check).
+                for k in 0..8 {
+                    let mut bad = point.clone();
+                    bad[k] += 1;
+                    assert_eq!(
+                        map.coordinates(&bad).unwrap(),
+                        general_map.coordinates(&bad).unwrap(),
+                        "bourbaki={expected_is_bourbaki} sample={sample} k={k}"
+                    );
+                }
+            }
+        }
     }
 }

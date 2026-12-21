@@ -8,7 +8,7 @@
 use crate::basis::Gram;
 use crate::error::{EnumerationError, RangeError};
 use crate::int::Int;
-use crate::shortvec::for_each_short;
+use crate::shortvec::for_each_half_space;
 
 /// Largest supported dimension for relevant-vector enumeration.
 ///
@@ -29,18 +29,36 @@ pub const MAX_RELEVANT_DIM: usize = 16;
 struct CosetMinima {
     n: usize,
     cosets: usize,
-    norms: Vec<Option<i128>>,
-    counts: Vec<u32>,
+    /// `u128::MAX` marks an unseen coset; valid squared norms are in
+    /// `0..=i128::MAX < u128::MAX`.
+    norms: Vec<u128>,
+    /// Full-space path uses 0/1/2/3 with `slots = 2`; half-space path uses
+    /// 0/1/2 (empty, unique representative, tied) with `slots = 1`.
+    counts: Vec<u8>,
+    slots: usize,
     blocks: Vec<i128>,
 }
 
 impl CosetMinima {
+    fn new_half_space(cosets: usize, n: usize) -> Self {
+        Self {
+            n,
+            cosets,
+            norms: vec![u128::MAX; cosets],
+            counts: vec![0; cosets],
+            slots: 1,
+            blocks: vec![0; cosets * n],
+        }
+    }
+
+    #[cfg(test)]
     fn new(cosets: usize, n: usize) -> Self {
         Self {
             n,
             cosets,
-            norms: vec![None; cosets],
+            norms: vec![u128::MAX; cosets],
             counts: vec![0; cosets],
+            slots: 2,
             blocks: vec![0; 2 * cosets * n],
         }
     }
@@ -48,9 +66,9 @@ impl CosetMinima {
     /// Rewinds the leading entries for a component walk: the first `cosets`
     /// counts are cleared and the first `cosets` norms forgotten, so no
     /// earlier component's minima leak into this one. Blocks need no
-    /// clearing: [`offer`](Self::offer) writes a block before raising its
-    /// count, and [`materialize_relevant`] only reads blocks whose count
-    /// reached two.
+    /// clearing: [`offer_half_space`](Self::offer_half_space) writes a block
+    /// before raising its count, and [`materialize_relevant_half_space`] only
+    /// reads blocks whose count is one.
     ///
     /// The buffers keep their capacity across calls; the caller sizes them
     /// for the whole lattice, so every component fits.
@@ -61,20 +79,47 @@ impl CosetMinima {
     fn reset(&mut self, cosets: usize, n: usize) {
         self.n = n;
         self.cosets = cosets;
-        self.norms[..cosets].fill(None);
+        self.norms[..cosets].fill(u128::MAX);
         self.counts[..cosets].fill(0);
     }
 
     fn block(&self, mask: usize, slot: usize) -> &[i128] {
-        let start = (mask * 2 + slot) * self.n;
+        let start = (mask * self.slots + slot) * self.n;
         &self.blocks[start..start + self.n]
     }
 
     fn block_mut(&mut self, mask: usize, slot: usize) -> &mut [i128] {
-        let start = (mask * 2 + slot) * self.n;
+        let start = (mask * self.slots + slot) * self.n;
         &mut self.blocks[start..start + self.n]
     }
 
+    /// Records a vector from the central half-space `H_+`. Because `v` and
+    /// `-v` share the same squared norm and parity coset, a coset is
+    /// Voronoi-relevant iff its minimum in `H_+` is attained uniquely
+    /// (`counts[mask] == 1`).
+    fn offer_half_space<S: CosetSink>(
+        &mut self,
+        mask: usize,
+        coordinates: &[i128],
+        norm_sq: i128,
+        sink: &mut S,
+    ) {
+        let norm = norm_sq.unsigned_abs();
+        let current = self.norms[mask];
+        if norm < current {
+            if current != u128::MAX {
+                sink.reset();
+            }
+            self.norms[mask] = norm;
+            self.counts[mask] = 1;
+            self.block_mut(mask, 0).copy_from_slice(coordinates);
+        } else if norm == current {
+            sink.tie();
+            self.counts[mask] = 2;
+        }
+    }
+
+    #[cfg(test)]
     fn offer<S: CosetSink>(
         &mut self,
         mask: usize,
@@ -82,32 +127,23 @@ impl CosetMinima {
         norm_sq: i128,
         sink: &mut S,
     ) {
-        match self.norms[mask] {
-            None => {
-                self.norms[mask] = Some(norm_sq);
-                self.counts[mask] = 1;
-                self.block_mut(mask, 0).copy_from_slice(coordinates);
-            }
-            Some(current) if norm_sq < current => {
-                self.norms[mask] = Some(norm_sq);
-                self.counts[mask] = 1;
-                self.block_mut(mask, 0).copy_from_slice(coordinates);
+        let norm = norm_sq.unsigned_abs();
+        let current = self.norms[mask];
+        if norm < current {
+            if current != u128::MAX {
                 sink.reset();
             }
-            Some(current) if norm_sq == current => {
-                sink.tie();
-                // Count past two so a coset with four or more minima reports
-                // `3` however the walk orders arrivals; only the first two
-                // blocks are stored. `materialize_relevant` still selects on
-                // `== 2`, so the result no longer depends on emission order.
-                let count = self.counts[mask];
-                if count < 2 {
-                    let slot = usize::try_from(count).unwrap_or(2);
-                    self.block_mut(mask, slot).copy_from_slice(coordinates);
-                }
-                self.counts[mask] = count.saturating_add(1).min(3);
+            self.norms[mask] = norm;
+            self.counts[mask] = 1;
+            self.block_mut(mask, 0).copy_from_slice(coordinates);
+        } else if norm == current {
+            sink.tie();
+            let count = self.counts[mask];
+            if count < 2 {
+                self.block_mut(mask, usize::from(count))
+                    .copy_from_slice(coordinates);
             }
-            Some(_) => {}
+            self.counts[mask] = count.saturating_add(1).min(3);
         }
     }
 }
@@ -174,7 +210,7 @@ pub fn relevant_vectors<T: Int>(
 pub(crate) mod unstable {
     use super::{
         CosetMinima, CosetSink, EnumerationError, Gram, Int, NoSink, RangeError, check_dimension,
-        collect_coset_minima_with, component_gram_into, materialize_relevant,
+        collect_coset_minima_with, component_gram_into, materialize_relevant_half_space,
         orthogonal_components_into, parity_mask, radius_for_parity_ball,
         radius_for_parity_ball_into,
     };
@@ -217,7 +253,7 @@ pub(crate) mod unstable {
             Ok(Self {
                 dim: dimension,
                 enumeration: crate::shortvec::unstable::EnumerationScratch::new(dimension)?,
-                minima: CosetMinima::new(1 << dimension, dimension),
+                minima: CosetMinima::new_half_space(1 << dimension, dimension),
                 seen: Vec::new(),
                 newly_seen: Vec::new(),
                 components: Vec::new(),
@@ -265,15 +301,20 @@ pub(crate) mod unstable {
                 }
                 self.minima.reset(coset_count, n);
                 let minima = &mut self.minima;
-                self.enumeration.for_each_prefix(
+                self.enumeration.for_each_half_space_prefix(
                     gram,
                     radius_sq,
                     node_budget,
                     |coordinates, norm_sq| {
-                        minima.offer(parity_mask(coordinates), coordinates, norm_sq, &mut NoSink);
+                        minima.offer_half_space(
+                            parity_mask(coordinates),
+                            coordinates,
+                            norm_sq,
+                            &mut NoSink,
+                        );
                     },
                 )?;
-                return Ok(materialize_relevant(&self.minima));
+                return Ok(materialize_relevant_half_space(&self.minima));
             }
             let mut remaining = node_budget;
             let mut all = Vec::new();
@@ -287,16 +328,21 @@ pub(crate) mod unstable {
                 }
                 self.minima.reset(coset_count, k);
                 let minima = &mut self.minima;
-                let nodes = self.enumeration.for_each_prefix(
+                let nodes = self.enumeration.for_each_half_space_prefix(
                     &block,
                     radius_sq,
                     remaining,
                     |coordinates, norm_sq| {
-                        minima.offer(parity_mask(coordinates), coordinates, norm_sq, &mut NoSink);
+                        minima.offer_half_space(
+                            parity_mask(coordinates),
+                            coordinates,
+                            norm_sq,
+                            &mut NoSink,
+                        );
                     },
                 )?;
                 remaining -= nodes;
-                let vectors = materialize_relevant(&self.minima);
+                let vectors = materialize_relevant_half_space(&self.minima);
                 for vector in vectors {
                     let mut embedded = vec![0i128; n];
                     for (position, &coordinate) in self.components[index].iter().enumerate() {
@@ -422,7 +468,7 @@ pub(crate) mod unstable {
             return Ok((Vec::new(), stats, 0));
         }
 
-        let mut minima = CosetMinima::new(coset_count, gram.dim());
+        let mut minima = CosetMinima::new_half_space(coset_count, gram.dim());
         let mut sink = CountingSink::default();
         let walk_start = Instant::now();
         let nodes =
@@ -433,7 +479,7 @@ pub(crate) mod unstable {
         stats.ties_stored = sink.ties;
 
         let finalize_start = Instant::now();
-        let relevant = materialize_relevant(&minima);
+        let relevant = materialize_relevant_half_space(&minima);
         stats.finalize_ns = u64::try_from(finalize_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         stats.output_len = u64::try_from(relevant.len()).unwrap_or(u64::MAX);
         Ok((relevant, stats, nodes))
@@ -522,9 +568,9 @@ fn relevant_connected<T: Int>(
     if coset_count == 0 {
         return Ok((Vec::new(), 0));
     }
-    let mut minima = CosetMinima::new(coset_count, gram.dim());
+    let mut minima = CosetMinima::new_half_space(coset_count, gram.dim());
     let nodes = collect_coset_minima_with(gram, radius_sq, node_budget, &mut minima, &mut NoSink)?;
-    Ok((materialize_relevant(&minima), nodes))
+    Ok((materialize_relevant_half_space(&minima), nodes))
 }
 
 /// Computes the parity-coset count and the smallest radius whose ball holds a
@@ -576,14 +622,35 @@ fn collect_coset_minima_with<T: Int, S: CosetSink>(
     minima: &mut CosetMinima,
     sink: &mut S,
 ) -> Result<u64, EnumerationError> {
-    let nodes = for_each_short(gram, radius_sq, node_budget, |coordinates, norm_sq| {
+    let nodes = for_each_half_space(gram, radius_sq, node_budget, |coordinates, norm_sq| {
         sink.emission();
         let mask = parity_mask(coordinates);
-        minima.offer(mask, coordinates, norm_sq, sink);
+        minima.offer_half_space(mask, coordinates, norm_sq, sink);
     })?;
     Ok(nodes)
 }
 
+fn materialize_relevant_half_space(minima: &CosetMinima) -> Vec<Vec<i128>> {
+    let mut relevant = Vec::new();
+    for mask in 1..minima.cosets {
+        if minima.counts[mask] != 1 {
+            continue;
+        }
+        let a = minima.block(mask, 0);
+        if let Some(neg) = a
+            .iter()
+            .map(|&x| x.checked_neg())
+            .collect::<Option<Vec<i128>>>()
+        {
+            relevant.push(a.to_vec());
+            relevant.push(neg);
+        }
+    }
+    relevant.sort_unstable();
+    relevant
+}
+
+#[cfg(test)]
 fn materialize_relevant(minima: &CosetMinima) -> Vec<Vec<i128>> {
     let mut relevant = Vec::new();
     for mask in 1..minima.cosets {
@@ -615,16 +682,13 @@ struct NoSink;
 impl CosetSink for NoSink {}
 
 fn parity_mask(coordinates: &[i128]) -> usize {
-    coordinates
-        .iter()
-        .enumerate()
-        .fold(0usize, |mask, (i, &value)| {
-            if value & 1 == 0 {
-                mask
-            } else {
-                mask | (1 << i)
-            }
-        })
+    let mut mask = 0usize;
+    for (i, &value) in coordinates.iter().enumerate() {
+        if value & 1 != 0 {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 /// The cap applies to the *lattice* dimension, before any decomposition: a
@@ -667,7 +731,9 @@ mod tests {
     /// opposite-first order used to fill both blocks and report relevant.
     #[test]
     fn four_minima_stay_irrelevant_in_any_arrival_order() {
-        use super::{CosetMinima, NoSink, materialize_relevant, parity_mask};
+        use super::{
+            CosetMinima, NoSink, materialize_relevant, materialize_relevant_half_space, parity_mask,
+        };
         let (a, b) = ([1i128, 1], [1i128, -1]);
         let (neg_a, neg_b) = ([-1i128, -1], [-1i128, 1]);
         assert_eq!(parity_mask(&a), parity_mask(&b));
@@ -690,6 +756,21 @@ mod tests {
         minima.offer(parity_mask(&neg_a), &neg_a, 2, &mut sink);
         let out = materialize_relevant(&minima);
         assert_eq!(out, vec![neg_a.to_vec(), a.to_vec()]);
+
+        // Half-space tie-breaking: unique winner stays relevant; any tie is
+        // rejected; a strictly smaller norm resets the coset back to unique.
+        let mut hs = CosetMinima::new_half_space(4, 2);
+        hs.offer_half_space(parity_mask(&a), &a, 4, &mut sink);
+        hs.offer_half_space(parity_mask(&b), &b, 4, &mut sink);
+        assert_eq!(
+            materialize_relevant_half_space(&hs),
+            Vec::<Vec<i128>>::new()
+        );
+        hs.offer_half_space(parity_mask(&a), &a, 2, &mut sink);
+        assert_eq!(
+            materialize_relevant_half_space(&hs),
+            vec![neg_a.to_vec(), a.to_vec()]
+        );
     }
 
     /// The profiled path returns the same vectors as the public one, with

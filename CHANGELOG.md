@@ -6,9 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Opt-in additive `simd512` feature enabling the x86-64 `v4` (AVX-512) dispatch tier via safe `#[archmage::attune]` kernels, keeping bit-identical output with no FMA. [#20](https://github.com/nanithefkuc/lattica/issues/20).
+- `Nested::reduce_into`, writing canonical coset representatives into caller-provided scratch without heap allocation up to dimension 64 and leaving `out` unchanged on error. [#20](https://github.com/nanithefkuc/lattica/issues/20).
+
 ### Changed
 
 - Relaxed dependency requirements in `Cargo.toml` from exact (`=`) pins to SemVer caret floors and migrated x86 SIMD kernels to `#[archmage::attune]`.
+- Extended bit-identical x86-64 `v3` and opt-in `v4` dispatch across single-vector `transform`, `8`-column (`E_8`), `16`-column, `24x24`, and general-shape `transform_batch` / `transform_batch_soa`. [#20](https://github.com/nanithefkuc/lattica/issues/20).
+- Added specialized closed-form `CoordinateMap` paths for `Z^n` and `E_8` bases bypassing generic rational elimination, an `i64` fast path in `ff_update`, and division-free binary `gcd`. [#20](https://github.com/nanithefkuc/lattica/issues/20).
+- `Nested::contains` and `Nested::coset_index` reuse the fixed stack workspace up to dimension 64. [#20](https://github.com/nanithefkuc/lattica/issues/20).
+- `scripts/coverage.sh` sweeps `v4 v3 scalar` with `--all-features` on AVX-512VL hosts and `v3 scalar` with `--no-default-features --features simd,internals` elsewhere. [#20](https://github.com/nanithefkuc/lattica/issues/20).
+
+### Fixed
+
+- Recovered exact short-vector and Voronoi-relevant enumeration overhead via a checked common-denominator walk (with dividing-denominator fast paths in the reduced-rational fallback) and central half-space symmetry (`+v` / `-v`) in `relevant_vectors`. [#19](https://github.com/nanithefkuc/lattica/issues/19).
 
 ## [1.2.0] - 2026-12-14
 
