@@ -86,15 +86,16 @@ have run when a budget or range error returns.
   reports overflow. No wrapping, arbitrary precision, or float fallback.
 - **Arithmetic domain:** checked fixed-width integers of any declared width are
   the existing exact domain. The independent fixed-width foundation crate is
-  pre-approved (`U5`) but enters only for a measured consumer need, exact-pinned.
+  pre-approved (`U5`) but enters only for a measured consumer need, using a SemVer caret floor.
 - **Coordinates, not ambient points:** metrics come from `c G cᵀ`; named
   constructors compute determinants, minima, and kissing numbers, never store them.
 - **Reduction:** exact rational `Delta` and fraction-free GSO; the predicate
   enforced equals `reduce::is_reduced`. Floats never decide it.
 - **Oracles:** expected values come from independent certificates, brute force,
   or published constants; LLL is checked by certificate, never a pinned basis.
-- **Dependencies:** runtime deps are exact-pinned `simdispatch` and `archmage`,
-  both behind default `simd`. `std` is required in every configuration.
+- **Dependencies (`U4`):** runtime deps use SemVer caret floors for
+  `simdispatch` and `archmage`, both behind default `simd`. `std` is required
+  in every configuration.
 
 ---
 
@@ -104,9 +105,12 @@ have run when a budget or range error returns.
   cache it; never call unrestricted `simdispatch::backend()` or add detection
   (`X3`, `K2`). Dispatched output is bit-identical to the portable reference:
   scalar row order, separate multiply and add, no FMA or reassociation (`K4`).
-- **Tiers:** `TIERS` is `v3 scalar`. `V3GfniCrypto` shares the V3 arm and is
-  covered by direct kernel tests; verify the resolved backend before claiming
-  ISA coverage (`K3`).
+- **Tiers:** `TIERS` is `v3 scalar`; opt-in feature `simd512` enables the
+  `v4` AVX-512 tier (`scripts/coverage.sh` sweeps `v4 v3 scalar` with
+  `--all-features` on AVX-512VL hosts and `v3 scalar` with
+  `--no-default-features --features simd,internals` elsewhere). `V3GfniCrypto`
+  shares the V3 arm and is covered by direct kernel tests; verify the resolved
+  backend before claiming ISA coverage (`K3`).
 - **Coverage (`U7`):** `COV_IGNORE` is empty; every library line counts.
 - **Unsafe:** library code forbids `unsafe`; only counting-allocator test
   adapters carry per-item allowances with `SINCE–THUS` proofs.

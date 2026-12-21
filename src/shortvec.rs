@@ -57,7 +57,7 @@
 
 use crate::basis::Gram;
 use crate::error::{EnumerationError, Op, RangeError};
-use crate::int::{Int, ff_update};
+use crate::int::{Int, binary_gcd_u64, binary_gcd_u128, ff_update};
 
 /// Default ceiling on nodes visited by one enumeration.
 ///
@@ -157,11 +157,14 @@ impl<O: EnumerationObserver> EnumerationObserver for &mut O {
 
 /// Reusable enumeration buffers: the widened Gram factored in place into
 /// normalized per-component triangular coefficients, the positive row
-/// denominators, the depth-first coordinates, and the component bookkeeping
-/// (one label slot per index plus a reusable member queue).
+/// denominators, the optional common-denominator multipliers, the depth-first
+/// coordinates, and the component bookkeeping (one label slot per index plus
+/// a reusable member queue).
 struct Buffers {
     upper: Vec<i128>,
     weights: Vec<i128>,
+    multipliers_u64: Vec<u64>,
+    multipliers_u128: Vec<u128>,
     coords: Vec<i128>,
     labels: Vec<usize>,
     members: Vec<usize>,
@@ -172,11 +175,44 @@ impl Buffers {
         Self {
             upper: vec![0i128; n * n],
             weights: vec![0i128; n],
+            multipliers_u64: vec![0u64; n],
+            multipliers_u128: vec![0u128; n],
             coords: vec![0i128; n],
             labels: vec![usize::MAX; n],
             members: Vec::with_capacity(n),
         }
     }
+}
+
+/// Enumerates nonzero vectors in one central half-space (`+v` only, never `-v`):
+/// the highest-indexed nonzero coordinate is strictly positive.
+pub(crate) fn for_each_half_space<T, F>(
+    gram: &Gram<T>,
+    radius_sq: i128,
+    budget: u64,
+    visit: F,
+) -> Result<u64, EnumerationError>
+where
+    T: Int,
+    F: FnMut(&[i128], i128),
+{
+    let n = gram.dim();
+    if radius_sq < 0 {
+        return Err(EnumerationError::InvalidRadius { radius_sq });
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut buffers = Buffers::new(n);
+    enumerate_with_mode(
+        &mut buffers,
+        gram,
+        radius_sq,
+        budget,
+        true,
+        visit,
+        &mut Unobserved,
+    )
 }
 
 fn for_each_short_observed<T, F, O>(
@@ -202,7 +238,15 @@ where
         return Ok(0);
     }
     let mut buffers = Buffers::new(n);
-    enumerate_with(&mut buffers, gram, radius_sq, budget, visit, observer)
+    enumerate_with_mode(
+        &mut buffers,
+        gram,
+        radius_sq,
+        budget,
+        false,
+        visit,
+        observer,
+    )
 }
 
 /// Depth-first enumeration over caller-owned buffers, sized at least for
@@ -223,18 +267,101 @@ where
     F: FnMut(&[i128], i128),
     O: EnumerationObserver,
 {
+    enumerate_with_mode(buffers, gram, radius_sq, budget, false, visit, observer)
+}
+
+fn enumerate_with_mode<T, F, O>(
+    buffers: &mut Buffers,
+    gram: &Gram<T>,
+    radius_sq: i128,
+    budget: u64,
+    half_space: bool,
+    visit: F,
+    observer: &mut O,
+) -> Result<u64, EnumerationError>
+where
+    T: Int,
+    F: FnMut(&[i128], i128),
+    O: EnumerationObserver,
+{
     let n = gram.dim();
     if n == 0 {
         return Ok(0);
     }
     factor_into(buffers, gram, n)?;
 
+    // When `lcm(weights) * radius_sq` fits in a single unsigned word (`u64`,
+    // or `i128`), carry the partial norm as one integer scaled by `common_den`
+    // and avoid per-node `gcd` calls altogether. Every child satisfies
+    // `s^2 * mult[k] <= target - acc`, so intermediates never overflow.
+    let common = common_denominator(&buffers.weights[..n], radius_sq);
     let Buffers {
         upper,
         weights,
+        multipliers_u64,
+        multipliers_u128,
         coords,
         ..
     } = buffers;
+
+    if let Some((common_den, target)) = common {
+        if let (Ok(common_u64), Ok(target_u64)) = (u64::try_from(common_den), u64::try_from(target))
+        {
+            for k in 0..n {
+                let w = u64::try_from(weights[k]).expect("positive weight divides common_u64");
+                multipliers_u64[k] = common_u64 / w;
+            }
+            let mut walk = Walk {
+                upper,
+                weights,
+                n,
+                radius: radius_sq,
+                coords: &mut coords[..],
+                budget,
+                nodes: 0,
+                observer,
+                visit,
+            };
+            walk.descend_common_u64(
+                n,
+                0,
+                0,
+                half_space,
+                common_den,
+                target_u64,
+                &multipliers_u64[..n],
+            )?;
+            return Ok(walk.nodes);
+        }
+        let target_u128 = u128::try_from(target).expect("nonnegative target fits in u128");
+        let common_u128 = u128::try_from(common_den).expect("positive common_den fits in u128");
+        for k in 0..n {
+            let w = u128::try_from(weights[k]).expect("positive weight divides common_u128");
+            multipliers_u128[k] = common_u128 / w;
+        }
+        let mut walk = Walk {
+            upper,
+            weights,
+            n,
+            radius: radius_sq,
+            coords: &mut coords[..],
+            budget,
+            nodes: 0,
+            observer,
+            visit,
+        };
+        walk.descend_common_u128(
+            n,
+            0,
+            0,
+            half_space,
+            common_den,
+            target_u128,
+            &multipliers_u128[..n],
+        )?;
+        return Ok(walk.nodes);
+    }
+
     let mut walk = Walk {
         upper,
         weights,
@@ -247,8 +374,26 @@ where
         visit,
     };
     // The root partial norm is zero over one.
-    walk.descend(n, (0, 1), 0)?;
+    walk.descend(n, (0, 1), 0, half_space)?;
     Ok(walk.nodes)
+}
+
+/// Computes `lcm(weights)` and `lcm(weights) * radius_sq` when both fit in
+/// positive `i128`, enabling the division-free integer partial-norm walk.
+fn common_denominator(weights: &[i128], radius_sq: i128) -> Option<(i128, i128)> {
+    let mut lcm = 1i128;
+    for &w in weights {
+        if w <= 0 {
+            return None;
+        }
+        let g = gcd(lcm, w);
+        lcm = lcm.checked_mul(w / g)?;
+    }
+    let target = radius_sq.checked_mul(lcm)?;
+    if target < 0 {
+        return None;
+    }
+    Some((lcm, target))
 }
 /// Finds the minimal squared norm and the kissing number of a lattice.
 ///
@@ -481,6 +626,220 @@ struct Walk<'a, F, O> {
 }
 
 impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
+    /// Common-denominator `u64` traversal: `acc` and `target` represent
+    /// `common_den * (partial norm)` and `common_den * radius_sq`, avoiding all
+    /// `gcd` calls and 128-bit divisions in the inner loop.
+    #[allow(clippy::too_many_arguments)]
+    fn descend_common_u64(
+        &mut self,
+        remaining: usize,
+        acc: u64,
+        tail: i128,
+        half_space: bool,
+        common_den: i128,
+        target: u64,
+        multipliers: &[u64],
+    ) -> Result<(), EnumerationError> {
+        self.nodes += 1;
+        self.observer.node();
+        if self.nodes > self.budget {
+            return Err(EnumerationError::EnumerationBudget { nodes: self.nodes });
+        }
+
+        if remaining == 0 {
+            self.observer.leaf();
+            let coords = &self.coords[..self.n];
+            if coords.iter().all(|&c| c == 0) {
+                return Ok(());
+            }
+            self.observer.leaf_norm();
+            let norm_sq = exact_div(i128::from(acc), common_den)?;
+            (self.visit)(coords, norm_sq);
+            return Ok(());
+        }
+
+        let k = remaining - 1;
+        let n = self.n;
+        let diagonal = self.upper[k * n + k];
+        let room = target - acc;
+        let mult = multipliers[k];
+        let bound = i128::from((room / mult).isqrt());
+
+        let mut lo = ceil_div(sub(neg(bound)?, tail)?, diagonal);
+        let hi = floor_div(sub(bound, tail)?, diagonal);
+        if half_space {
+            let start = i128::from(k == 0);
+            if lo < start {
+                lo = start;
+            }
+        }
+        if lo > hi {
+            self.coords[k] = 0;
+            return Ok(());
+        }
+
+        let child_base = if k > 0 && !half_space {
+            let mut base = 0i128;
+            let row = &self.upper[(k - 1) * n..k * n];
+            for j in k + 1..n {
+                let c = self.coords[j];
+                if c != 0 {
+                    self.observer.tail_term();
+                    base = add(base, mul(row[j], c)?)?;
+                }
+            }
+            base
+        } else {
+            0
+        };
+        let child_diagonal = if k > 0 {
+            self.upper[(k - 1) * n + k]
+        } else {
+            0
+        };
+
+        let mut value = lo;
+        let mut s = add(mul(diagonal, value)?, tail)?;
+        let mut child_tail = add(mul(child_diagonal, value)?, child_base)?;
+        loop {
+            let child_acc = if s != 0 {
+                // `|s| <= bound <= sqrt(room / mult) <= u32::MAX`, so the
+                // product fits in `u64` and `child_acc <= target`.
+                let s_abs = u64::try_from(s.unsigned_abs()).expect("bounded by u32::MAX");
+                acc + s_abs * s_abs * mult
+            } else {
+                acc
+            };
+            self.coords[k] = value;
+            self.descend_common_u64(
+                k,
+                child_acc,
+                child_tail,
+                half_space && value == 0,
+                common_den,
+                target,
+                multipliers,
+            )?;
+            if value == hi {
+                break;
+            }
+            value = match value.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+            s = add(s, diagonal)?;
+            child_tail = add(child_tail, child_diagonal)?;
+        }
+        self.coords[k] = 0;
+        Ok(())
+    }
+
+    /// Common-denominator `u128` traversal for cases where `common_den * radius`
+    /// fits in `i128` but exceeds `u64`.
+    #[allow(clippy::too_many_arguments)]
+    fn descend_common_u128(
+        &mut self,
+        remaining: usize,
+        acc: u128,
+        tail: i128,
+        half_space: bool,
+        common_den: i128,
+        target: u128,
+        multipliers: &[u128],
+    ) -> Result<(), EnumerationError> {
+        self.nodes += 1;
+        self.observer.node();
+        if self.nodes > self.budget {
+            return Err(EnumerationError::EnumerationBudget { nodes: self.nodes });
+        }
+
+        if remaining == 0 {
+            self.observer.leaf();
+            let coords = &self.coords[..self.n];
+            if coords.iter().all(|&c| c == 0) {
+                return Ok(());
+            }
+            self.observer.leaf_norm();
+            let acc_i128 = i128::try_from(acc).expect("bounded by nonnegative i128 target");
+            let norm_sq = exact_div(acc_i128, common_den)?;
+            (self.visit)(coords, norm_sq);
+            return Ok(());
+        }
+
+        let k = remaining - 1;
+        let n = self.n;
+        let diagonal = self.upper[k * n + k];
+        let room = target - acc;
+        let mult = multipliers[k];
+        let bound = i128::try_from((room / mult).isqrt()).expect("isqrt of u128 fits in i128");
+
+        let mut lo = ceil_div(sub(neg(bound)?, tail)?, diagonal);
+        let hi = floor_div(sub(bound, tail)?, diagonal);
+        if half_space {
+            let start = i128::from(k == 0);
+            if lo < start {
+                lo = start;
+            }
+        }
+        if lo > hi {
+            self.coords[k] = 0;
+            return Ok(());
+        }
+
+        let child_base = if k > 0 && !half_space {
+            let mut base = 0i128;
+            let row = &self.upper[(k - 1) * n..k * n];
+            for j in k + 1..n {
+                let c = self.coords[j];
+                if c != 0 {
+                    self.observer.tail_term();
+                    base = add(base, mul(row[j], c)?)?;
+                }
+            }
+            base
+        } else {
+            0
+        };
+        let child_diagonal = if k > 0 {
+            self.upper[(k - 1) * n + k]
+        } else {
+            0
+        };
+
+        let mut value = lo;
+        let mut s = add(mul(diagonal, value)?, tail)?;
+        let mut child_tail = add(mul(child_diagonal, value)?, child_base)?;
+        loop {
+            let child_acc = if s != 0 {
+                let s_abs = s.unsigned_abs();
+                acc + s_abs * s_abs * mult
+            } else {
+                acc
+            };
+            self.coords[k] = value;
+            self.descend_common_u128(
+                k,
+                child_acc,
+                child_tail,
+                half_space && value == 0,
+                common_den,
+                target,
+                multipliers,
+            )?;
+            if value == hi {
+                break;
+            }
+            value = match value.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+            s = add(s, diagonal)?;
+            child_tail = add(child_tail, child_diagonal)?;
+        }
+        self.coords[k] = 0;
+        Ok(())
+    }
+
     /// Chooses coordinate `remaining - 1`, with `acc` the reduced
     /// nonnegative rational partial norm `(num, den)` and `tail` the exact
     /// suffix sum of the coordinates already fixed.
@@ -492,6 +851,7 @@ impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
         remaining: usize,
         acc: (i128, i128),
         tail: i128,
+        half_space: bool,
     ) -> Result<(), EnumerationError> {
         self.nodes += 1;
         self.observer.node();
@@ -522,7 +882,11 @@ impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
         // Room for row `k` is `radius - acc` as a fraction; the bound on
         // `|S_k|` follows from `S_k² / w_k ≤ room` after cancelling the gcds
         // that keep the product inside the width.
-        let room_num = sub(mul(self.radius, acc.1)?, acc.0)?;
+        let room_num = if acc.1 == 1 {
+            sub(self.radius, acc.0)?
+        } else {
+            sub(mul(self.radius, acc.1)?, acc.0)?
+        };
         if room_num < 0 {
             return Ok(());
         }
@@ -537,19 +901,30 @@ impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
             isqrt(floor_div(product, denominator / cancelled))
         };
 
-        let lo = ceil_div(sub(neg(bound)?, tail)?, diagonal);
+        let mut lo = ceil_div(sub(neg(bound)?, tail)?, diagonal);
         let hi = floor_div(sub(bound, tail)?, diagonal);
+        if half_space {
+            let start = i128::from(k == 0);
+            if lo < start {
+                lo = start;
+            }
+        }
+        if lo > hi {
+            self.coords[k] = 0;
+            return Ok(());
+        }
 
         // Every child at level `k - 1` needs the row-`k - 1` suffix sum over
         // the coordinates above `k`, which are frozen throughout this value
         // loop. Form it once; each child's own tail is then one rank-one
         // update with its chosen value.
-        let child_base = if k > 0 {
+        let child_base = if k > 0 && !half_space {
             let mut base = 0i128;
+            let row = &self.upper[(k - 1) * n..k * n];
             for j in k + 1..n {
                 if self.coords[j] != 0 {
                     self.observer.tail_term();
-                    base = add(base, mul(self.upper[(k - 1) * n + j], self.coords[j])?)?;
+                    base = add(base, mul(row[j], self.coords[j])?)?;
                 }
             }
             base
@@ -569,15 +944,15 @@ impl<F: FnMut(&[i128], i128), O: EnumerationObserver> Walk<'_, F, O> {
             // norm; the sum is formed fresh so siblings never accumulate
             // into one another. A zero suffix skips the fraction entirely.
             let child_acc = if s != 0 {
-                frac_add((acc.0, acc.1), square_over(s, self.weights[k])?)?
+                frac_add_square_over(acc, s, self.weights[k])?
             } else {
-                (acc.0, acc.1)
+                acc
             };
             // The interval was derived from this exact rational inequality;
             // a second cross-product comparison would only add overflow risk.
             self.coords[k] = value;
             let child_tail = add(mul(child_diagonal, value)?, child_base)?;
-            self.descend(k, child_acc, child_tail)?;
+            self.descend(k, child_acc, child_tail, half_space && value == 0)?;
             value = match value.checked_add(1) {
                 Some(next) => next,
                 None => break,
@@ -630,23 +1005,13 @@ fn exact_div(a: i128, b: i128) -> Result<i128, RangeError> {
 /// denominator or minor, so the result is representable even for a minimum
 /// signed numerator.
 fn gcd(a: i128, b: i128) -> i128 {
-    let mut x = a.unsigned_abs();
-    let mut y = b.unsigned_abs();
-    if x == 1 || y == 1 {
-        return 1;
+    let x = a.unsigned_abs();
+    let y = b.unsigned_abs();
+    if let (Ok(left), Ok(right)) = (u64::try_from(x), u64::try_from(y)) {
+        return i128::from(binary_gcd_u64(left, right));
     }
-    if let (Ok(mut left), Ok(mut right)) = (u64::try_from(x), u64::try_from(y)) {
-        while right != 0 {
-            (left, right) = (right, left % right);
-        }
-        return i128::from(left);
-    }
-    while y != 0 {
-        let remainder = x % y;
-        x = y;
-        y = remainder;
-    }
-    i128::try_from(x).expect("gcd is bounded by a positive denominator or minor")
+    i128::try_from(binary_gcd_u128(x, y))
+        .expect("gcd is bounded by a positive denominator or minor")
 }
 
 /// `S² / w` as a reduced pair. A square that fits is reduced directly;
@@ -659,6 +1024,9 @@ fn square_over(s: i128, w: i128) -> Result<(i128, i128), RangeError> {
         return Ok((mul(s, s)?, 1));
     }
     if let Some(square) = s.checked_mul(s) {
+        if square % w == 0 {
+            return Ok((square / w, 1));
+        }
         let divisor = gcd(square, w);
         return Ok((square / divisor, w / divisor));
     }
@@ -668,6 +1036,59 @@ fn square_over(s: i128, w: i128) -> Result<(i128, i128), RangeError> {
     let shared = gcd(divisor, rest);
     let numerator = mul(mul(divisor / shared, quotient)?, quotient)?;
     Ok((numerator, rest / shared))
+}
+
+/// Adds `s² / w` to the reduced nonnegative fraction `acc`, avoiding
+/// redundant `gcd` calls when denominators match or divide cleanly.
+fn frac_add_square_over(acc: (i128, i128), s: i128, w: i128) -> Result<(i128, i128), RangeError> {
+    let (acc_num, acc_den) = acc;
+    if acc_num == 0 {
+        return square_over(s, w);
+    }
+    if w == 1 {
+        let sq = mul(s, s)?;
+        return if acc_den == 1 {
+            Ok((add(acc_num, sq)?, 1))
+        } else {
+            Ok((add(acc_num, mul(sq, acc_den)?)?, acc_den))
+        };
+    }
+    if let Some(sq) = s.checked_mul(s) {
+        if acc_den == w {
+            if let Some(num) = acc_num.checked_add(sq) {
+                if num % w == 0 {
+                    return Ok((num / w, 1));
+                }
+                let g = gcd(num, w);
+                return Ok((num / g, w / g));
+            }
+        } else if w % acc_den == 0 {
+            let scale = w / acc_den;
+            if let Some(scaled) = acc_num.checked_mul(scale)
+                && let Some(num) = scaled.checked_add(sq)
+            {
+                if num % w == 0 {
+                    return Ok((num / w, 1));
+                }
+                let g = gcd(num, w);
+                return Ok((num / g, w / g));
+            }
+        } else if acc_den % w == 0 {
+            let scale = acc_den / w;
+            if let Some(scaled) = sq.checked_mul(scale)
+                && let Some(num) = acc_num.checked_add(scaled)
+            {
+                if num % acc_den == 0 {
+                    return Ok((num / acc_den, 1));
+                }
+                // `gcd(acc_num, acc_den) == 1` implies `gcd(num, scale) == 1`,
+                // so any factor shared with `acc_den = w * scale` divides `w`.
+                let g = gcd(num, w);
+                return Ok((num / g, acc_den / g));
+            }
+        }
+    }
+    frac_add(acc, square_over(s, w)?)
 }
 
 /// Sum of two reduced nonnegative fractions, cancelling the gcd of the
@@ -693,6 +1114,26 @@ fn frac_add(left: (i128, i128), right: (i128, i128)) -> Result<(i128, i128), Ran
     }
     if right_den == 1 {
         return Ok((add(left_num, mul(right_num, left_den)?)?, left_den));
+    }
+    if left_den == right_den {
+        let numerator = add(left_num, right_num)?;
+        if numerator % left_den == 0 {
+            return Ok((numerator / left_den, 1));
+        }
+        let divisor = gcd(numerator, left_den);
+        return Ok((numerator / divisor, left_den / divisor));
+    }
+    if right_den % left_den == 0 {
+        let scale = right_den / left_den;
+        let numerator = add(mul(left_num, scale)?, right_num)?;
+        let divisor = gcd(numerator, left_den);
+        return Ok((numerator / divisor, right_den / divisor));
+    }
+    if left_den % right_den == 0 {
+        let scale = left_den / right_den;
+        let numerator = add(left_num, mul(right_num, scale)?)?;
+        let divisor = gcd(numerator, right_den);
+        return Ok((numerator / divisor, left_den / divisor));
     }
     let shared = gcd(left_den, right_den);
     let numerator = add(
@@ -946,7 +1387,7 @@ pub(crate) mod unstable {
         /// # Errors
         ///
         /// As [`for_each`](EnumerationScratch::for_each).
-        pub(crate) fn for_each_prefix<T, F>(
+        pub(crate) fn for_each_half_space_prefix<T, F>(
             &mut self,
             gram: &Gram<T>,
             radius_sq: i128,
@@ -967,11 +1408,12 @@ pub(crate) mod unstable {
             if radius_sq < 0 {
                 return Err(EnumerationError::InvalidRadius { radius_sq });
             }
-            enumerate_with(
+            super::enumerate_with_mode(
                 &mut self.buffers,
                 gram,
                 radius_sq,
                 budget,
+                true,
                 visit,
                 &mut Unobserved,
             )
@@ -1459,5 +1901,141 @@ mod tests {
             super::square_over(1i128 << 100, 1i128 << 120).unwrap(),
             (1i128 << 80, 1),
         );
+    }
+
+    #[test]
+    fn frac_add_and_square_over_fast_paths_match_reduced_form() {
+        // Equal denominators with reduction and with exact integer collapse.
+        assert_eq!(super::frac_add((1, 6), (2, 6)).unwrap(), (1, 2));
+        assert_eq!(super::frac_add((1, 6), (5, 6)).unwrap(), (1, 1));
+        // Dividing denominators in both directions.
+        assert_eq!(super::frac_add((1, 3), (1, 6)).unwrap(), (1, 2));
+        assert_eq!(super::frac_add((1, 6), (1, 3)).unwrap(), (1, 2));
+        // `frac_add_square_over`: zero acc, w=1, matching/dividing dens, and collapse.
+        // Inputs `acc` are reduced fractions (`gcd(num, den) == 1`).
+        assert_eq!(super::frac_add_square_over((0, 1), 3, 9).unwrap(), (1, 1));
+        assert_eq!(super::frac_add_square_over((1, 2), 3, 1).unwrap(), (19, 2));
+        assert_eq!(super::frac_add_square_over((1, 1), 3, 1).unwrap(), (10, 1));
+        assert_eq!(super::frac_add_square_over((5, 6), 1, 6).unwrap(), (1, 1));
+        assert_eq!(super::frac_add_square_over((1, 6), 1, 6).unwrap(), (1, 3));
+        assert_eq!(super::frac_add_square_over((1, 3), 2, 6).unwrap(), (1, 1));
+        assert_eq!(super::frac_add_square_over((1, 3), 1, 6).unwrap(), (1, 2));
+        assert_eq!(super::frac_add_square_over((5, 6), 1, 3).unwrap(), (7, 6));
+        assert_eq!(super::frac_add_square_over((1, 6), 5, 3).unwrap(), (17, 2));
+        assert_eq!(super::frac_add_square_over((5, 6), 4, 3).unwrap(), (37, 6));
+        assert_eq!(super::frac_add_square_over((1, 6), 1, 3).unwrap(), (1, 2));
+        assert_eq!(super::frac_add_square_over((1, 2), 1, 3).unwrap(), (5, 6));
+        // `square_over` exact collapse.
+        assert_eq!(super::square_over(6, 9).unwrap(), (4, 1));
+        // Rational fallback when `lcm(weights) * radius_sq` exceeds `i128`.
+        assert_eq!(
+            super::common_denominator(&[1i128 << 100, 3], 1i128 << 30),
+            None
+        );
+        assert_eq!(super::common_denominator(&[0, 2], 4), None);
+    }
+
+    #[test]
+    fn half_space_enumeration_pairs_with_negations() {
+        use crate::named::d_n;
+        let g = d_n::<i64>(6).unwrap();
+        let mut full = Vec::new();
+        for_each_short(&g, 4, DEFAULT_NODE_BUDGET, |c, norm| {
+            full.push((c.to_vec(), norm));
+        })
+        .unwrap();
+        let mut doubled = Vec::new();
+        super::for_each_half_space(&g, 4, DEFAULT_NODE_BUDGET, |c, norm| {
+            doubled.push((c.to_vec(), norm));
+            doubled.push((c.iter().map(|&x| -x).collect(), norm));
+        })
+        .unwrap();
+        full.sort();
+        doubled.sort();
+        assert_eq!(doubled, full);
+        assert_eq!(
+            super::for_each_half_space(&g, -1, DEFAULT_NODE_BUDGET, |_, _| {}),
+            Err(EnumerationError::InvalidRadius { radius_sq: -1 })
+        );
+        let empty = Gram::<i64>::from_rows(0, &[]).unwrap();
+        assert_eq!(super::for_each_half_space(&empty, 1, 8, |_, _| {}), Ok(0));
+    }
+
+    #[test]
+    fn rational_fallback_and_u128_common_den_paths_match_oracle() {
+        // Orthogonal prime-sized block forces `lcm(weights) * radius_sq` past
+        // `i128`, exercising the reduced-rational `descend` path with non-unit
+        // denominators in both full-space and half-space modes.
+        let huge_diag = (1i128 << 120) + 1;
+        let g_rat = Gram::<i128>::from_rows(3, &[3, -1, 0, -1, 3, 0, 0, 0, huge_diag]).unwrap();
+        let mut full = Vec::new();
+        for_each_short(&g_rat, 10, DEFAULT_NODE_BUDGET, |c, norm| {
+            assert_eq!(g_rat.norm_sq(c).unwrap(), norm);
+            full.push((c.to_vec(), norm));
+        })
+        .unwrap();
+        let mut doubled = Vec::new();
+        super::for_each_half_space(&g_rat, 10, DEFAULT_NODE_BUDGET, |c, norm| {
+            doubled.push((c.to_vec(), norm));
+            doubled.push((c.iter().map(|&x| -x).collect(), norm));
+        })
+        .unwrap();
+        full.sort();
+        doubled.sort();
+        assert_eq!(doubled, full);
+        assert!(matches!(
+            for_each_short(&g_rat, 10, 2, |_, _| {}),
+            Err(EnumerationError::EnumerationBudget { .. })
+        ));
+
+        // 3D `A_3` scaled by `2^30` keeps Bareiss products inside `i128` while
+        // forcing `target = 24 * 2^60 > u64::MAX`, exercising
+        // `descend_common_u128` (including budget & half-space).
+        let scale = 1i128 << 30;
+        let g_u128 = Gram::<i128>::from_rows(
+            3,
+            &[
+                2 * scale,
+                -scale,
+                0,
+                -scale,
+                2 * scale,
+                -scale,
+                0,
+                -scale,
+                2 * scale,
+            ],
+        )
+        .unwrap();
+        let mut full_u128 = Vec::new();
+        for_each_short(&g_u128, 2 * scale, DEFAULT_NODE_BUDGET, |c, norm| {
+            assert_eq!(norm, 2 * scale);
+            full_u128.push((c.to_vec(), norm));
+        })
+        .unwrap();
+        let mut doubled_u128 = Vec::new();
+        super::for_each_half_space(&g_u128, 2 * scale, DEFAULT_NODE_BUDGET, |c, norm| {
+            doubled_u128.push((c.to_vec(), norm));
+            doubled_u128.push((c.iter().map(|&x| -x).collect(), norm));
+        })
+        .unwrap();
+        full_u128.sort();
+        doubled_u128.sort();
+        assert_eq!(doubled_u128, full_u128);
+        assert_eq!(full_u128.len(), 12);
+        assert!(matches!(
+            for_each_short(&g_u128, 2 * scale, 2, |_, _| {}),
+            Err(EnumerationError::EnumerationBudget { .. })
+        ));
+
+        // Trigger `lo > hi` pruning cleanly on both integer and rational walks.
+        let skewed = Gram::<i128>::from_rows(2, &[1, 1, 1, 3]).unwrap();
+        let mut count = 0u64;
+        for_each_short(&skewed, 2, DEFAULT_NODE_BUDGET, |c, norm| {
+            assert_eq!(skewed.norm_sq(c).unwrap(), norm);
+            count += 1;
+        })
+        .unwrap();
+        assert_eq!(count, 4);
     }
 }

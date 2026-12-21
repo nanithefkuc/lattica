@@ -1,6 +1,6 @@
 [package]
 name = "lattica"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -27,14 +27,16 @@ default = ["simd"]
 # Runtime-dispatched real-vector kernels. Selection is stack-wide through
 # simdispatch; archmage supplies safe capability tokens and memory operations.
 simd = ["dep:archmage", "dep:simdispatch"]
+# Opt-in AVX-512 (x86-64 v4) dispatch tier. Additive; requires `simd`.
+simd512 = ["simd", "simdispatch/avx512", "archmage/avx512"]
 # Unstable implementation APIs, exempt from compatibility guarantees.
 internals = []
 
 [dependencies]
-# Exact pins: `simdispatch` owns the tier ladder, and Cargo admits one
-# `archmage` 0.9.x per build, so both move with the simdispatch release.
-archmage = { version = "=0.9.33", optional = true }
-simdispatch = { version = "=0.2.1", optional = true }
+# Caret floors (U4): `simdispatch` owns the tier ladder and Cargo unifies one
+# compatible `archmage` 0.9.x per build.
+archmage = { version = "0.9.33", optional = true }
+simdispatch = { version = "0.2.1", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

@@ -16,9 +16,19 @@ pub mod kernel {
     };
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     pub use crate::kernel::x86::{
-        transform_batch_soa_avx2, transform_batch_soa_fixed_16_block8,
-        transform_batch_soa_fixed_24_block6, transform_batch_soa_fixed_24_block8,
-        transform_batch_soa_fixed_24_block12,
+        transform_avx2, transform_batch_aos_avx2, transform_batch_soa_avx2,
+        transform_batch_soa_blocked_avx2, transform_batch_soa_fixed_8_block8,
+        transform_batch_soa_fixed_16_block8, transform_batch_soa_fixed_24_block6,
+        transform_batch_soa_fixed_24_block8, transform_batch_soa_fixed_24_block12,
+        transform_fixed_8_avx2, transform_fixed_16_avx2, transform_fixed_24_avx2,
+    };
+    #[cfg(all(feature = "simd512", target_arch = "x86_64"))]
+    pub use crate::kernel::x86::{
+        transform_avx512, transform_batch_aos_avx512, transform_batch_soa_blocked_avx512,
+        transform_batch_soa_fixed_8_block8_avx512, transform_batch_soa_fixed_16_block8_avx512,
+        transform_batch_soa_fixed_16_block16_avx512, transform_batch_soa_fixed_24_block12_avx512,
+        transform_batch_soa_fixed_24_block24_avx512, transform_fixed_8_avx512,
+        transform_fixed_16_avx512, transform_fixed_24_avx512,
     };
 }
 

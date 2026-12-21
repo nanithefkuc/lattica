@@ -248,7 +248,7 @@ pub fn e8_generator() -> [[f64; 8]; 8] {
 }
 
 /// Twice the legacy ambient basis, shared by its real and exact presentations.
-fn e8_generator_numerators() -> [i8; 64] {
+pub(crate) fn e8_generator_numerators() -> [i8; 64] {
     let mut rows = [0; 64];
     rows[0] = 4;
     for i in 1..7 {
