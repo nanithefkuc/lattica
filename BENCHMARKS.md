@@ -16,6 +16,12 @@ unreleased exact-domain changes.
 | Golden Cove | Intel Core i7-12700K | Linux 7.2.6, CachyOS | 1.98.1 | 8 |
 | Tiger Lake | Intel Core i5-1135G7 | Linux 7.2.7, Arch Linux | 1.100.1 | 3 |
 
+Wave 2 paired same-session medians below use fixed host order **Intel Core
+i5-1135G7 (Willow Cove, native best `v4` with `simd512`) / Intel Core i7-12700K
+(Golden Cove, native best `v3`)**, Linux 7.2.7 Arch Linux / Linux 7.2.6
+CachyOS, `rustc 1.100.1 (2026-11-25)`, `RAYON_NUM_THREADS=1`, `setarch -R`,
+isolated cores `3` / `8`.
+
 | Setting | Value |
 | --- | --- |
 | Source | `lattica` at `2b2cd01` on both hosts, except the superseded sixteen-output column |
@@ -86,13 +92,59 @@ Square `transform`, Criterion middle estimates.
 
 | Public entry | Geometry | Dispatched when |
 | --- | --- | --- |
-| `transform_batch_soa` | 16 outputs, any row count | Every batch size |
-| `transform_batch_soa` | Exact 24-by-24 geometry | Every batch size |
-| `transform_batch` | Exact 24-by-24 array-of-structures geometry | At least 4 vectors |
+| `transform` | `cols >= 8` (fixed kernels for 8, 16, 24) | Always on x86-64 `v3` and opt-in `v4` |
+| `transform_batch` (`AoS`) | `cols >= 8` (fixed kernels for 8, 16, 24; no transpose) | Always on x86-64 `v3` and opt-in `v4` |
+| `transform_batch_soa` | 8 outputs, 16 outputs, exact 24-by-24 | Every batch size on x86-64 `v3` and opt-in `v4` |
+| `transform_batch_soa` | All other shapes | At least 4 vectors (4-lane `v3` handles `4..=7` on `v4` hosts) |
 
-- Other shapes and single-vector calls use the portable path.
-- Separate multiply and add preserve scalar accumulation order and bit identity.
-- Forced backend requests do not prove that a particular geometry used SIMD.
+- Smaller column counts and general `SoA` batches under 4 vectors use the portable path.
+- Separate multiply and add preserve scalar accumulation order and bit identity (`K4`); no FMA is used.
+- Forced backend requests do not prove that a particular geometry used SIMD; `v4` resolution requires the opt-in `simd512` feature.
+
+### Wave 2 paired kernel medians (Willow Cove `v4` / Golden Cove `v3`)
+
+Single-vector `transform` (ns), same-session base (portable) vs candidate:
+
+| Dimension | Base (ns) | Candidate `v4`/`v3` (ns) | Willow Cove `v3` (ns) |
+| ---: | ---: | ---: | ---: |
+| 8 | 37.6 / 24.2 | 14.0 / 9.4 | 15.4 |
+| 12 | 63.9 / 34.2 | 21.4 / 17.3 | 32.7 |
+| 16 | 94.3 / 53.9 | 27.2 / 15.9 | 29.8 |
+| 20 | 129.5 / 69.5 | 51.5 / 29.7 | 61.7 |
+| 24 | 176.1 / 90.9 | 54.5 / 24.9 | 57.1 |
+| 32 | 303.7 / 173.6 | 95.8 / 54.4 | 127.8 |
+
+`transform_batch_soa` (ns), same-session base vs candidate:
+
+| Shape | Vectors | Base (ns) | Candidate `v4`/`v3` (ns) | Willow Cove `v3` (ns) |
+| --- | ---: | ---: | ---: | ---: |
+| 8x8 | 1 | 255.9 / 70.7 | 85.6 / 38.8 | 85.3 |
+| 8x8 | 4 | 165.0 / 86.8 | 40.5 / 22.0 | 40.5 |
+| 8x8 | 64 | 1,039.2 / 708.7 | 360.6 / 207.4 | 407.1 |
+| 8x8 | 257 | 4,763.6 / 2,063.6 | 1,477.9 / 847.0 | 1,669.2 |
+| 16x16 | 8 | 234.6 / 109.8 | 194.1 / 104.7 | 232.3 |
+| 16x16 | 64 | 1,554.8 / 764.6 | 1,388.2 / 786.7 | 1,561.8 |
+| 16x16 | 257 | 6,465.1 / 3,138.1 | 5,734.4 / 3,150.3 | 6,355.1 |
+| 24x24 | 8 | 458.0 / 216.2 | 417.3 / 193.1 | 440.7 |
+| 24x24 | 64 | 3,412.7 / 1,485.9 | 3,172.1 / 1,562.0 | 3,424.1 |
+| 24x24 | 257 | 14,492.5 / 6,709.3 | 13,249.0 / 6,916.6 | 14,565.1 |
+| 12x12 | 4 | 345.9 / 184.7 | 87.6 / 41.5 | 83.1 |
+| 12x12 | 257 | 11,405.7 / 5,192.6 | 3,241.9 / 2,023.0 | 4,204.0 |
+| 16x12 | 257 | 14,542.6 / 6,496.8 | 4,294.4 / 2,620.2 | 5,914.4 |
+| 23x24 | 257 | 45,496.5 / 19,192.9 | 13,286.2 / 7,433.6 | 14,767.2 |
+| 8x13 | 257 | 8,032.2 / 3,531.0 | 2,496.2 / 1,792.6 | 3,556.5 |
+
+`transform_batch` (`AoS`, ns), same-session base vs candidate:
+
+| Shape | Vectors | Base (ns) | Candidate `v4`/`v3` (ns) | Willow Cove `v3` (ns) |
+| --- | ---: | ---: | ---: | ---: |
+| 8x8 | 4 | 127.8 / 71.9 | 36.1 / 21.1 | 45.5 |
+| 8x8 | 257 | 8,576.7 / 4,232.6 | 1,853.5 / 1,052.9 | 2,252.3 |
+| 12x12 | 257 | 15,355.7 / 9,581.3 | 4,183.9 / 3,793.8 | 6,905.6 |
+| 16x16 | 257 | 23,290.0 / 13,412.3 | 5,901.8 / 3,248.3 | 6,253.8 |
+| 24x24 | 4 | 526.8 / 286.4 | 192.5 / 103.5 | 217.7 |
+| 24x24 | 64 | 4,483.2 / 2,179.9 | 3,091.8 / 1,662.2 | 3,366.9 |
+| 24x24 | 257 | 18,519.6 / 8,565.2 | 12,393.5 / 6,418.8 | 13,416.0 |
 
 ## Lattice reduction
 
@@ -175,6 +227,37 @@ Public `relevant_vectors`, with published facet counts checked before timing.
 | 12 | `Z^12` | 24 | 3.8/3.8 | - |
 | 12 | `A_12` | 156 | 92,862.6/89,591.6 | - |
 | 12 | `D_12` | 264 | 371,313.4/359,232.1 | 869,510.033/1,660,791.966 |
+
+### Wave 2 paired exact-domain, `CoordinateMap`, and `Nested` medians
+
+Fixed host order: **Intel Core i5-1135G7 / Intel Core i7-12700K**.
+
+| Workload | Base | Candidate |
+| --- | ---: | ---: |
+| `D_24` `norm_sq` control (ns) | 1,248.8 / 612.1 | 1,253.2 / 560.0 |
+| `D_24` `census`, radius-sq 2 (µs) | 1,514.9 / 673.5 | 1,026.2 / 477.2 |
+| `D_12` `relevant_vectors` (µs) | 1,655,130.7 / 736,720.0 | 294,075.2 / 130,407.0 |
+| `CoordinateMap` prepare `Z^8` (ns) | 2,266.8 / 1,314.7 | 70.7 / 48.6 |
+| `CoordinateMap` prepare `E_8` (ns) | 23,898.1 / 12,482.9 | 72.6 / 38.8 |
+| `CoordinateMap` query `Z^8` (ns) | 1,820.3 / 829.6 | 11.4 / 6.4 |
+| `CoordinateMap` query `E_8` (ns) | 2,094.8 / 973.3 | 22.2 / 11.6 |
+| `CoordinateMap` prepare general 8x8 (ns) | 12,481.4 / 6,313.5 | 11,916.3 / 5,977.2 |
+| `Nested::reduce` dim 8 (ns) | 162.5 / 83.3 | 114.5 / 50.4 |
+| `Nested::reduce_into` dim 8 (ns) | - | 104.9 / 44.5 |
+| `Nested::reduce` dim 24 (ns) | 648.8 / 262.1 | 473.5 / 209.5 |
+| `Nested::reduce_into` dim 24 (ns) | - | 462.2 / 212.7 |
+| `adjugate` dim 24 (µs) | 523.9 / 221.3 | 131.6 / 72.5 |
+| `is_positive_definite` dim 24 (µs) | 46.2 / 19.8 | 14.5 / 8.5 |
+| `lll` dim 24 `insertion_light` (µs) | 183.2 / 73.7 | 86.7 / 44.4 |
+| `lll_deep_prepared` dim 24 `insertion_light` (µs) | 266.9 / 114.7 | 183.1 / 84.0 |
+| `for_each_short` `D_8` radius-sq 4 (µs) | 338.1 / 153.6 | 105.9 / 45.2 |
+| `for_each_short` `D_16` radius-sq 4 (µs) | 14,830.6 / 6,641.3 | 7,603.9 / 3,476.1 |
+| `for_each_short` `D_24` radius-sq 4 (µs) | 141,652.6 / 63,228.2 | 90,385.2 / 40,176.4 |
+| `relevant_vectors` `E_8` (µs) | 6,025.6 / 2,701.4 | 1,143.9 / 539.7 |
+| `relevant_vectors` `A_12` (µs) | 402,156.6 / 181,216.2 | 75,143.7 / 34,622.9 |
+
+The recorded `1.0.0` Willow Cove guard baseline was `1,251.7 µs` for `D_24`
+`census` (radius-sq 2) and `869,510.0 µs` for `D_12` `relevant_vectors`.
 
 ## LLL comparison
 

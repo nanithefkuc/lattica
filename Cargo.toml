@@ -27,6 +27,8 @@ default = ["simd"]
 # Runtime-dispatched real-vector kernels. Selection is stack-wide through
 # simdispatch; archmage supplies safe capability tokens and memory operations.
 simd = ["dep:archmage", "dep:simdispatch"]
+# Opt-in AVX-512 (x86-64 v4) dispatch tier. Additive; requires `simd`.
+simd512 = ["simd", "simdispatch/avx512", "archmage/avx512"]
 # Unstable implementation APIs, exempt from compatibility guarantees.
 internals = []
 

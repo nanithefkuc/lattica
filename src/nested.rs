@@ -214,20 +214,107 @@ impl<T: Int> Nested<T> {
             }
             .into());
         }
-        let mut work: Vec<i128> = Vec::with_capacity(n);
-        for &coordinate in coordinates {
-            work.push(coordinate.widen());
+        let mut reduced = vec![T::ZERO; n];
+        self.reduce_into(coordinates, &mut reduced)?;
+        Ok(reduced)
+    }
+
+    /// Reduces `coordinates` to its canonical coset representative into
+    /// caller-owned `out`.
+    ///
+    /// Uses a fixed stack workspace for dimensions up to 64 so steady-state
+    /// calls perform zero heap allocations; larger dimensions use a temporary
+    /// heap workspace. Validation precedes mutation: a shape error or an
+    /// arithmetic overflow leaves `out` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`LatticeError::Range`] with [`RangeError::Shape`] if `coordinates` or
+    /// `out` does not have length `n`, and with [`RangeError::Overflow`] on a
+    /// width budget exceeded by an intermediate or by the final narrowing.
+    pub fn reduce_into(&self, coordinates: &[T], out: &mut [T]) -> Result<(), LatticeError> {
+        let n = self.radices.len();
+        if coordinates.len() != n {
+            return Err(RangeError::Shape {
+                expected: n,
+                found: coordinates.len(),
+            }
+            .into());
         }
+        if out.len() != n {
+            return Err(RangeError::Shape {
+                expected: n,
+                found: out.len(),
+            }
+            .into());
+        }
+        self.with_reduced_work(coordinates, |work| {
+            // Verify every narrowing before mutating `out` so an overflow
+            // leaves caller storage untouched.
+            for &value in work {
+                let _ = T::narrow(value)?;
+            }
+            for (slot, &value) in out.iter_mut().zip(work.iter()) {
+                *slot = T::narrow(value)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `f` on the reduced `i128` coordinate vector, using stack storage
+    /// for dimensions up to 64 to avoid heap allocation in the common case.
+    fn with_reduced_work<R>(
+        &self,
+        coordinates: &[T],
+        f: impl FnOnce(&[i128]) -> Result<R, LatticeError>,
+    ) -> Result<R, LatticeError> {
+        const STACK_DIM: usize = 64;
+        let n = self.radices.len();
+        if coordinates.len() != n {
+            return Err(RangeError::Shape {
+                expected: n,
+                found: coordinates.len(),
+            }
+            .into());
+        }
+        if n <= STACK_DIM {
+            let mut stack = [0i128; STACK_DIM];
+            let work = &mut stack[..n];
+            for (slot, &coordinate) in work.iter_mut().zip(coordinates) {
+                *slot = coordinate.widen();
+            }
+            self.reduce_work_in_place(work)?;
+            f(work)
+        } else {
+            let mut work: Vec<i128> = Vec::with_capacity(n);
+            for &coordinate in coordinates {
+                work.push(coordinate.widen());
+            }
+            self.reduce_work_in_place(&mut work)?;
+            f(&work)
+        }
+    }
+
+    fn reduce_work_in_place(&self, work: &mut [i128]) -> Result<(), LatticeError> {
+        let n = self.radices.len();
         for k in 0..n {
             // Every pivot is positive: the Hermite form sign-normalizes its
             // pivots, and a zero pivot would have rejected the pair as
             // degenerate at construction.
             let pivot = self.hermite.get(k, k).widen();
-            let quotient = work[k].try_div_floor(pivot)?;
+            let (quotient, remainder) =
+                if let (Ok(w64), Ok(p64)) = (i64::try_from(work[k]), i64::try_from(pivot)) {
+                    (
+                        i128::from(w64.try_div_floor(p64)?),
+                        i128::from(w64.rem_euclid(p64)),
+                    )
+                } else {
+                    (work[k].try_div_floor(pivot)?, work[k].rem_euclid(pivot))
+                };
             if quotient.is_zero() {
                 continue;
             }
-            work[k] = work[k].rem_euclid(pivot);
+            work[k] = remainder;
             for (column, value) in work.iter_mut().enumerate().skip(k + 1) {
                 let entry = self.hermite.get(k, column).widen();
                 if entry.is_zero() {
@@ -236,11 +323,7 @@ impl<T: Int> Nested<T> {
                 *value = value.try_sub(quotient.try_mul(entry)?)?;
             }
         }
-        let mut reduced = Vec::with_capacity(n);
-        for value in work {
-            reduced.push(T::narrow(value)?);
-        }
-        Ok(reduced)
+        Ok(())
     }
 
     /// Whether `coordinates` lie in the shaping lattice.
@@ -254,8 +337,12 @@ impl<T: Int> Nested<T> {
     /// [`LatticeError::Range`] if `coordinates` is not `n` long or an
     /// intermediate exceeds a width budget.
     pub fn contains(&self, coordinates: &[T]) -> Result<bool, LatticeError> {
-        let reduced = self.reduce(coordinates)?;
-        Ok(reduced.iter().all(|&value| value.is_zero()))
+        self.with_reduced_work(coordinates, |work| {
+            for &value in work {
+                let _ = T::narrow(value)?;
+            }
+            Ok(work.iter().all(|&value| value == 0))
+        })
     }
 
     /// The index of the coset containing `coordinates`.
@@ -271,31 +358,33 @@ impl<T: Int> Nested<T> {
     /// [`LatticeError::Range`] if `coordinates` is not `n` long or an
     /// intermediate exceeds a width budget.
     pub fn coset_index(&self, coordinates: &[T]) -> Result<u128, LatticeError> {
-        let reduced = self.reduce(coordinates)?;
-        // Horner from the most significant digit: the value is
-        // `sum_k digit_k * prod_{j < k} radix_j`, accumulated in checked
-        // `u128`.
-        let mut value: u128 = 0;
-        for k in (0..self.radices.len()).rev() {
-            let digit = u128::try_from(reduced[k].widen()).map_err(|_| RangeError::Overflow {
-                op: Op::Mul,
-                width_bits: u128::BITS,
-            })?;
-            let radix =
-                u128::try_from(self.radices[k].widen()).map_err(|_| RangeError::Overflow {
+        self.with_reduced_work(coordinates, |work| {
+            // Horner from the most significant digit: the value is
+            // `sum_k digit_k * prod_{j < k} radix_j`, accumulated in checked
+            // `u128`.
+            let mut value: u128 = 0;
+            for k in (0..self.radices.len()).rev() {
+                let narrowed = T::narrow(work[k])?;
+                let digit = u128::try_from(narrowed.widen()).map_err(|_| RangeError::Overflow {
                     op: Op::Mul,
                     width_bits: u128::BITS,
                 })?;
-            value = value.checked_mul(radix).ok_or(RangeError::Overflow {
-                op: Op::Mul,
-                width_bits: u128::BITS,
-            })?;
-            value = value.checked_add(digit).ok_or(RangeError::Overflow {
-                op: Op::Add,
-                width_bits: u128::BITS,
-            })?;
-        }
-        Ok(value)
+                let radix =
+                    u128::try_from(self.radices[k].widen()).map_err(|_| RangeError::Overflow {
+                        op: Op::Mul,
+                        width_bits: u128::BITS,
+                    })?;
+                value = value.checked_mul(radix).ok_or(RangeError::Overflow {
+                    op: Op::Mul,
+                    width_bits: u128::BITS,
+                })?;
+                value = value.checked_add(digit).ok_or(RangeError::Overflow {
+                    op: Op::Add,
+                    width_bits: u128::BITS,
+                })?;
+            }
+            Ok(value)
+        })
     }
 
     /// Writes the `which`-th coset representative for a `u128` index, in
@@ -786,5 +875,43 @@ mod tests {
         assert!(rejected.is_err());
         assert!(pair.coset_representative(4, &mut out).is_err());
         assert_eq!(out, [7, 7]);
+    }
+
+    #[test]
+    fn reduce_into_matches_reduce_and_is_transactional() {
+        let transform = IntMatrix::<i64>::from_rows(2, 2, &[1, 2, 0, 5]).unwrap();
+        let pair = Nested::new(zn(2).unwrap(), transform).unwrap();
+        let mut out = [99i64; 2];
+        assert!(pair.reduce_into(&[1, 2, 3], &mut out).is_err());
+        assert_eq!(out, [99, 99]);
+        let mut bad_out = [88i64; 3];
+        assert!(pair.reduce_into(&[3, 4], &mut bad_out).is_err());
+        assert_eq!(bad_out, [88, 88, 88]);
+        for coords in [[3, 4], [-2, 1], [-7, 11], [0, 0]] {
+            pair.reduce_into(&coords, &mut out).unwrap();
+            assert_eq!(out.as_slice(), pair.reduce(&coords).unwrap().as_slice());
+        }
+
+        // Overflow leaves `out` untouched.
+        let wide_t = IntMatrix::<i128>::from_rows(3, 3, &[1, 2, 0, 0, 3, 0, 0, 0, 1]).unwrap();
+        let wide = Nested::new(zn(3).unwrap(), wide_t).unwrap();
+        let mut wide_out = [42i128; 3];
+        assert!(wide.reduce_into(&[i128::MAX, 0, 0], &mut wide_out).is_err());
+        assert_eq!(wide_out, [42, 42, 42]);
+
+        // Dimension above the stack buffer (64) uses the heap workspace cleanly.
+        let big = 65usize;
+        let mut big_t = IntMatrix::<i128>::zeros(big, big).unwrap();
+        for i in 0..big {
+            big_t.set(i, i, 3);
+        }
+        let big_pair = Nested::new(zn::<i128>(big).unwrap(), big_t).unwrap();
+        let mut big_in = vec![0i128; big];
+        for (i, slot) in big_in.iter_mut().enumerate() {
+            *slot = i128::try_from(i).unwrap() - 30;
+        }
+        let mut big_out = vec![0i128; big];
+        big_pair.reduce_into(&big_in, &mut big_out).unwrap();
+        assert_eq!(big_out, big_pair.reduce(&big_in).unwrap());
     }
 }

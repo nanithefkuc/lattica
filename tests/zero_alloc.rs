@@ -173,4 +173,62 @@ fn steady_state_coordinate_map_allocates_nothing() {
         allocs, 0,
         "warm CoordinateMap::coordinates_in allocated {allocs} times"
     );
+
+    // Specialized Z^8 and E_8 maps allocate nothing in steady state too.
+    let zn = lattica::named::zn_basis::<i64>(8).unwrap();
+    let zn_map = zn.coordinate_map().unwrap();
+    let e8_scaled = lattica::named::e8_scaled::<i64>().unwrap();
+    let e8_map = e8_scaled.numerator().coordinate_map().unwrap();
+    let mut s8 = [0i64; 8];
+    let e8_pt: [i64; 8] = [2, -2, 0, 0, 0, 0, 0, 0];
+    assert!(zn_map.coordinates_in(&e8_pt, &mut s8).unwrap().is_some());
+    assert!(e8_map.coordinates_in(&e8_pt, &mut s8).unwrap().is_some());
+    let spec_allocs = allocations_during(|| {
+        for _ in 0..100 {
+            assert!(zn_map.coordinates_in(&e8_pt, &mut s8).unwrap().is_some());
+            assert!(e8_map.coordinates_in(&e8_pt, &mut s8).unwrap().is_some());
+        }
+    });
+    assert_eq!(spec_allocs, 0, "specialized CoordinateMap allocated");
+}
+
+#[test]
+fn steady_state_nested_reduce_into_allocates_nothing() {
+    use lattica::Nested;
+    use lattica::int::IntMatrix;
+    use lattica::named::zn;
+
+    let transform = IntMatrix::<i64>::from_rows(
+        8,
+        8,
+        &[
+            1, 2, 0, 0, 0, 0, 0, 0, //
+            0, 5, 1, 0, 0, 0, 0, 0, //
+            0, 0, 3, 2, 0, 0, 0, 0, //
+            0, 0, 0, 4, 1, 0, 0, 0, //
+            0, 0, 0, 0, 3, 0, 0, 0, //
+            0, 0, 0, 0, 0, 2, 1, 0, //
+            0, 0, 0, 0, 0, 0, 5, 0, //
+            0, 0, 0, 0, 0, 0, 0, 7,
+        ],
+    )
+    .unwrap();
+    let pair = Nested::new(zn(8).unwrap(), transform).unwrap();
+    let input = [7i64, -3, 11, -9, 5, 4, -8, 15];
+    let mut out = [0i64; 8];
+    pair.reduce_into(&input, &mut out).unwrap();
+    let _ = pair.contains(&input).unwrap();
+    let _ = pair.coset_index(&input).unwrap();
+
+    let allocs = allocations_during(|| {
+        for _ in 0..100 {
+            pair.reduce_into(&input, &mut out).unwrap();
+            let _ = pair.contains(&input).unwrap();
+            let _ = pair.coset_index(&input).unwrap();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "warm Nested::reduce_into/contains/coset_index allocated {allocs} times"
+    );
 }

@@ -2,14 +2,20 @@
 //!
 //! The matrix-vector primitive walks a column-major transform: each input
 //! coordinate updates a contiguous run of outputs. SIMD lanes therefore hold
-//! independent outputs while every lane accumulates input coordinates in the
-//! same order as the scalar reference. The dispatched result is bit-identical,
-//! not merely numerically close.
+//! independent outputs (or independent batch vectors in `SoA` layout) while
+//! every lane accumulates input coordinates in the same order as the scalar
+//! reference. The dispatched result is bit-identical, not merely numerically
+//! close: separate multiply and add, with no FMA or reassociation.
 //!
-//! Two shapes dispatch on x86 v3 hardware: sixteen outputs at any batch size
-//! through the fixed block-8 kernel, and the exact twenty-four-by-twenty-four
-//! geometry at every batch size, where a fixed-geometry kernel carries all
-//! twelve output blocks per pass in registers.
+//! On x86-64 `v3` (and opt-in `simd512` `v4`) hardware:
+//! - single-vector [`transform`] dispatches for `cols >= 8`, with fixed
+//!   register-carried kernels for 8, 16, and 24 columns;
+//! - [`transform_batch`] (`AoS`) dispatches for `cols >= 8`, amortizing the
+//!   dispatch transition across the batch without transposing;
+//! - [`transform_batch_soa`] dispatches for 8 columns, 16 columns, and exact
+//!   24-by-24 geometry at every batch size, and for all other shapes once the
+//!   batch holds at least 4 vectors (4-lane `v3` handles `4..=7` on `v4` hosts
+//!   so small batches never drop to scalar).
 
 use crate::error::RangeError;
 
@@ -20,15 +26,20 @@ pub(crate) mod x86;
 use simdispatch::{Backend, Selection};
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-const LATTICA_TIERS: &[Backend] = &[Backend::V3GfniCrypto, Backend::V3, Backend::Scalar];
+const LATTICA_TIERS: &[Backend] = &[
+    #[cfg(feature = "simd512")]
+    Backend::V4,
+    Backend::V3GfniCrypto,
+    Backend::V3,
+    Backend::Scalar,
+];
 
 /// Applies a column-major dense transform, `out = input * matrix`.
 ///
 /// `matrix` contains `rows` contiguous rows of `cols` output coefficients.
-/// The output is initialized by this call. Single-vector geometry uses the
-/// scalar kernel: dispatch overhead dominates at the dimensions served by
-/// this crate, as recorded under dispatch geometry in `BENCHMARKS.md`. Use
-/// [`transform_batch`] to amortize dispatch over many vectors.
+/// The output is initialized by this call. On x86-64 `v3` (and opt-in `v4`)
+/// hardware, geometries with `cols >= 8` dispatch to bit-identical SIMD
+/// kernels; smaller column counts use the portable scalar path.
 ///
 /// # Errors
 ///
@@ -53,20 +64,46 @@ pub fn transform(
             found: out.len(),
         });
     }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    match backend() {
+        #[cfg(feature = "simd512")]
+        Backend::V4 if cols >= 8 => {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V4Token::summon() {
+                match cols {
+                    8 => x86::transform_fixed_8_avx512(token, matrix, input, out),
+                    16 => x86::transform_fixed_16_avx512(token, matrix, input, out),
+                    24 => x86::transform_fixed_24_avx512(token, matrix, input, out),
+                    _ => x86::transform_avx512(token, matrix, cols, input, out),
+                }
+                return Ok(());
+            }
+        }
+        Backend::V3GfniCrypto | Backend::V3 if cols >= 8 => {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V3Token::summon() {
+                match cols {
+                    8 => x86::transform_fixed_8_avx2(token, matrix, input, out),
+                    16 => x86::transform_fixed_16_avx2(token, matrix, input, out),
+                    24 => x86::transform_fixed_24_avx2(token, matrix, input, out),
+                    _ => x86::transform_avx2(token, matrix, cols, input, out),
+                }
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
     portable::transform_scalar(matrix, cols, input, out);
     Ok(())
 }
 
 /// Applies one column-major transform to a flat batch of input vectors.
 ///
-/// `inputs` is strided by `rows`; `outputs` is strided by `cols`. On x86 v3
-/// hardware the exact twenty-four-by-twenty-four geometry dispatches through
-/// the fixed structure-of-arrays kernel: a bounded run of vectors is
-/// transposed through stack scratch, dispatched, and transposed back, so the
-/// batch stays allocation-free while lanes remain independent vectors — the
-/// result is bit-identical to the portable path. Every other geometry uses
-/// the portable kernel, whose short strided vectors do not amortize dispatch.
-/// [`transform_batch_soa`] is the dispatched primitive for consumers that
+/// `inputs` is strided by `rows`; `outputs` is strided by `cols`. On x86-64
+/// `v3` (and opt-in `v4`) hardware, geometries with `cols >= 8` dispatch once
+/// per batch to register-carried kernels that preserve scalar operation order
+/// without transposing; smaller column counts use the portable path.
+/// [`transform_batch_soa`] is the lane-parallel primitive for consumers that
 /// keep whole batches in structure-of-arrays layout.
 ///
 /// # Errors
@@ -100,65 +137,33 @@ pub fn transform_batch(
     }
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if matches!(backend(), Backend::V3GfniCrypto | Backend::V3)
-        && rows == 24
-        && cols == 24
-        && vectors >= 4
-    {
-        use archmage::SimdToken;
-        // Selection stays simdispatch's single source of policy; summon only
-        // materializes the safe capability token for the selected tier.
-        if let Some(token) = archmage::X64V3Token::summon() {
-            dispatch_aos_24(token, matrix, vectors, inputs, outputs);
-            return Ok(());
+    match backend() {
+        #[cfg(feature = "simd512")]
+        Backend::V4 => {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V4Token::summon()
+                && cols >= 8
+            {
+                x86::transform_batch_aos_avx512(token, matrix, rows, cols, inputs, outputs);
+                return Ok(());
+            }
         }
+        Backend::V3GfniCrypto | Backend::V3 => {
+            use archmage::SimdToken;
+            // Selection stays simdispatch's single source of policy; summon only
+            // materializes the safe capability token for the selected tier.
+            if let Some(token) = archmage::X64V3Token::summon()
+                && cols >= 8
+            {
+                x86::transform_batch_aos_avx2(token, matrix, rows, cols, inputs, outputs);
+                return Ok(());
+            }
+        }
+        _ => {}
     }
+    let _ = vectors;
     portable::transform_batch_scalar(matrix, rows, cols, inputs, outputs);
     Ok(())
-}
-
-/// Transposes bounded runs of an array-of-structures batch through the fixed
-/// twenty-four-by-twenty-four kernel.
-///
-/// Each run is packed plane-major into stack scratch sized for `CHUNK`
-/// vectors, dispatched with the run's own lane count, and unpacked. Lanes are
-/// independent vectors, so packing changes no arithmetic: the result is
-/// bit-identical to [`portable::transform_batch_scalar`] at every batch size, ragged
-/// tails included. The stack scratch keeps the steady state allocation-free.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-fn dispatch_aos_24(
-    token: archmage::X64V3Token,
-    matrix: &[f64],
-    vectors: usize,
-    inputs: &[f64],
-    outputs: &mut [f64],
-) {
-    const N: usize = 24;
-    const CHUNK: usize = 64;
-    let mut input_plane = [0.0f64; N * CHUNK];
-    let mut output_plane = [0.0f64; N * CHUNK];
-    let mut offset = 0;
-    while offset < vectors {
-        let count = (vectors - offset).min(CHUNK);
-        // Pack `count` vectors plane-major: plane `r` is `input_plane[r*count..]`,
-        // exactly the layout the fixed kernel indexes with stride `count`.
-        for r in 0..N {
-            let plane = &mut input_plane[r * count..(r + 1) * count];
-            for (v, slot) in plane.iter_mut().enumerate() {
-                *slot = inputs[(offset + v) * N + r];
-            }
-        }
-        let packed = &input_plane[..N * count];
-        let packed_out = &mut output_plane[..N * count];
-        x86::transform_batch_soa_fixed_24_block12(token, matrix, count, packed, packed_out);
-        for v in 0..count {
-            let vector = &mut outputs[(offset + v) * N..(offset + v + 1) * N];
-            for (r, slot) in vector.iter_mut().enumerate() {
-                *slot = output_plane[r * count + v];
-            }
-        }
-        offset += count;
-    }
 }
 
 /// Applies a transform to a structure-of-arrays batch.
@@ -168,9 +173,10 @@ fn dispatch_aos_24(
 /// accumulates rows in scalar order. The result is therefore bit-identical to
 /// the portable reference across lane boundaries and ragged tails.
 ///
-/// On x86 v3 hardware two shapes dispatch: sixteen columns at any batch size
-/// through the fixed block-8 kernel, and the exact twenty-four-by-twenty-four
-/// geometry at any batch size. Everything else uses the portable kernel.
+/// On x86-64 `v3` (and opt-in `v4`) hardware, 8-column, 16-column, and exact
+/// 24-by-24 geometries dispatch at every batch size; all other geometries
+/// dispatch once the batch holds at least 4 vectors (with 4-lane `v3` handling
+/// `4..=7` vectors on `v4` hosts). Everything else uses the portable kernel.
 ///
 /// # Errors
 ///
@@ -213,29 +219,95 @@ pub fn transform_batch_soa(
     }
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if matches!(backend(), Backend::V3GfniCrypto | Backend::V3) {
-        use archmage::SimdToken;
-        // Selection remains simdispatch's single source of policy. Summon
-        // only materializes archmage's safe capability token for the tier
-        // already selected; it never chooses or upgrades a backend.
-        let token = archmage::X64V3Token::summon();
-        if cols == 16
-            && let Some(token) = token
-        {
-            x86::transform_batch_soa_fixed_16_block8(token, matrix, rows, vectors, inputs, outputs);
-            return Ok(());
+    match backend() {
+        #[cfg(feature = "simd512")]
+        Backend::V4 if vectors >= 8 => {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V4Token::summon() {
+                match cols {
+                    8 => {
+                        x86::transform_batch_soa_fixed_8_block8_avx512(
+                            token, matrix, rows, vectors, inputs, outputs,
+                        );
+                        return Ok(());
+                    }
+                    16 => {
+                        // Measured on Willow Cove: block-8 outperforms block-16.
+                        x86::transform_batch_soa_fixed_16_block8_avx512(
+                            token, matrix, rows, vectors, inputs, outputs,
+                        );
+                        return Ok(());
+                    }
+                    24 if rows == 24 => {
+                        x86::transform_batch_soa_fixed_24_block24_avx512(
+                            token, matrix, vectors, inputs, outputs,
+                        );
+                        return Ok(());
+                    }
+                    _ => {
+                        x86::transform_batch_soa_blocked_avx512(
+                            token, matrix, rows, cols, vectors, inputs, outputs,
+                        );
+                        return Ok(());
+                    }
+                }
+            }
         }
-        if rows == 24
-            && cols == 24
-            && let Some(token) = token
-        {
-            x86::transform_batch_soa_fixed_24_block12(token, matrix, vectors, inputs, outputs);
-            return Ok(());
+        #[cfg(feature = "simd512")]
+        Backend::V4 if vectors < 8 => {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V3Token::summon()
+                && dispatch_soa_v3(token, matrix, rows, cols, vectors, inputs, outputs)
+            {
+                return Ok(());
+            }
         }
+        Backend::V3GfniCrypto | Backend::V3 => {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V3Token::summon()
+                && dispatch_soa_v3(token, matrix, rows, cols, vectors, inputs, outputs)
+            {
+                return Ok(());
+            }
+        }
+        _ => {}
     }
 
     portable::transform_batch_soa_scalar(matrix, cols, vectors, inputs, outputs);
     Ok(())
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+fn dispatch_soa_v3(
+    token: archmage::X64V3Token,
+    matrix: &[f64],
+    rows: usize,
+    cols: usize,
+    vectors: usize,
+    inputs: &[f64],
+    outputs: &mut [f64],
+) -> bool {
+    match cols {
+        8 => {
+            x86::transform_batch_soa_fixed_8_block8(token, matrix, rows, vectors, inputs, outputs);
+            true
+        }
+        16 => {
+            x86::transform_batch_soa_fixed_16_block8(token, matrix, rows, vectors, inputs, outputs);
+            true
+        }
+        24 if rows == 24 => {
+            x86::transform_batch_soa_fixed_24_block12(token, matrix, vectors, inputs, outputs);
+            true
+        }
+        _ if vectors >= 4 => {
+            x86::transform_batch_soa_blocked_avx2(
+                token, matrix, rows, cols, vectors, inputs, outputs,
+            );
+            true
+        }
+        _ => false,
+    }
 }
 
 fn validate_matrix(matrix: &[f64], rows: usize, cols: usize) -> Result<(), RangeError> {
@@ -593,6 +665,309 @@ mod tests {
                     assert_eq!(got, want, "{rows} rows, {vectors} vectors");
                 }
             }
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    mod extended_avx2 {
+        use super::super::portable::{transform_batch_soa_scalar, transform_scalar};
+        use super::super::x86::{
+            transform_avx2, transform_batch_soa_avx2, transform_batch_soa_blocked_avx2,
+            transform_batch_soa_fixed_8_block8, transform_fixed_8_avx2, transform_fixed_16_avx2,
+            transform_fixed_24_avx2,
+        };
+        use archmage::{SimdToken, X64V3Token};
+
+        fn assert_bits_eq(got: &[f64], want: &[f64], label: &str) {
+            assert_eq!(got.len(), want.len(), "{label}: length");
+            for (idx, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{label}: lane {idx}");
+            }
+        }
+
+        fn make_matrix(rows: usize, cols: usize) -> Vec<f64> {
+            (0..rows * cols)
+                .map(|i| (f64::from(i as u32 % 199) - 99.0) / 64.0)
+                .collect()
+        }
+
+        fn make_inputs(rows: usize, vectors: usize) -> Vec<f64> {
+            (0..rows * vectors)
+                .map(|i| (f64::from(i as u32 % 251) - 125.0) / 16.0)
+                .collect()
+        }
+
+        #[test]
+        fn single_vector_avx2_kernels_are_bit_identical() {
+            let Some(token) = X64V3Token::summon() else {
+                return;
+            };
+            for rows in [1usize, 3, 8, 13, 16, 24] {
+                for cols in (1..=25).chain([32usize]) {
+                    let matrix = make_matrix(rows, cols);
+                    let input = make_inputs(rows, 1);
+                    let mut want = vec![0.0; cols];
+                    transform_scalar(&matrix, cols, &input, &mut want);
+                    let mut got = vec![0.0; cols];
+                    transform_avx2(token, &matrix, cols, &input, &mut got);
+                    assert_bits_eq(&got, &want, &format!("single_avx2 {rows}x{cols}"));
+                    if cols == 8 {
+                        got.fill(0.0);
+                        transform_fixed_8_avx2(token, &matrix, &input, &mut got);
+                        assert_bits_eq(&got, &want, &format!("single_fixed8_avx2 {rows}x8"));
+                    } else if cols == 16 {
+                        got.fill(0.0);
+                        transform_fixed_16_avx2(token, &matrix, &input, &mut got);
+                        assert_bits_eq(&got, &want, &format!("single_fixed16_avx2 {rows}x16"));
+                    } else if cols == 24 {
+                        got.fill(0.0);
+                        transform_fixed_24_avx2(token, &matrix, &input, &mut got);
+                        assert_bits_eq(&got, &want, &format!("single_fixed24_avx2 {rows}x24"));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn batch_soa_avx2_new_kernels_are_bit_identical() {
+            let Some(token) = X64V3Token::summon() else {
+                return;
+            };
+            for rows in [1usize, 7, 8, 16, 24] {
+                for vectors in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 64, 65] {
+                    let m8 = make_matrix(rows, 8);
+                    let inp = make_inputs(rows, vectors);
+                    let mut want = vec![0.0; 8 * vectors];
+                    transform_batch_soa_scalar(&m8, 8, vectors, &inp, &mut want);
+                    let mut got = vec![0.0; 8 * vectors];
+                    transform_batch_soa_fixed_8_block8(token, &m8, rows, vectors, &inp, &mut got);
+                    assert_bits_eq(&got, &want, &format!("fixed8_avx2 {rows}x8 v={vectors}"));
+                }
+            }
+            for (rows, cols) in [
+                (4usize, 1),
+                (4, 4),
+                (4, 5),
+                (8, 12),
+                (8, 13),
+                (12, 20),
+                (23, 24),
+            ] {
+                for vectors in [0usize, 1, 3, 4, 7, 9, 31, 65] {
+                    let m = make_matrix(rows, cols);
+                    let inp = make_inputs(rows, vectors);
+                    let mut want = vec![0.0; cols * vectors];
+                    transform_batch_soa_scalar(&m, cols, vectors, &inp, &mut want);
+                    let mut got = vec![0.0; cols * vectors];
+                    transform_batch_soa_blocked_avx2(
+                        token, &m, rows, cols, vectors, &inp, &mut got,
+                    );
+                    assert_bits_eq(
+                        &got,
+                        &want,
+                        &format!("blocked_avx2 {rows}x{cols} v={vectors}"),
+                    );
+                    got.fill(0.0);
+                    transform_batch_soa_avx2(token, &m, cols, vectors, &inp, &mut got);
+                    assert_bits_eq(
+                        &got,
+                        &want,
+                        &format!("generic_avx2 {rows}x{cols} v={vectors}"),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn public_aos_extended_shapes_are_bit_identical() {
+            for (rows, cols) in [(8usize, 8usize), (12, 12), (16, 16), (24, 24), (8, 5)] {
+                for vectors in [1usize, 3, 4, 8, 17, 65] {
+                    let m = make_matrix(rows, cols);
+                    let inp = make_inputs(rows, vectors);
+                    let mut want = vec![0.0; cols * vectors];
+                    super::super::portable::transform_batch_scalar(&m, rows, cols, &inp, &mut want);
+                    let mut got = vec![0.0; cols * vectors];
+                    super::super::transform_batch(&m, rows, cols, &inp, &mut got).unwrap();
+                    assert_bits_eq(&got, &want, &format!("aos {rows}x{cols} v={vectors}"));
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "simd512", target_arch = "x86_64"))]
+    mod avx512_tests {
+        use super::super::portable::{transform_batch_soa_scalar, transform_scalar};
+        use super::super::x86::{
+            transform_avx512, transform_batch_soa_blocked_avx512,
+            transform_batch_soa_fixed_8_block8_avx512, transform_batch_soa_fixed_16_block8_avx512,
+            transform_batch_soa_fixed_16_block16_avx512,
+            transform_batch_soa_fixed_24_block12_avx512,
+            transform_batch_soa_fixed_24_block24_avx512, transform_fixed_8_avx512,
+            transform_fixed_16_avx512, transform_fixed_24_avx512,
+        };
+        use archmage::{SimdToken, X64V4Token};
+        use core::cmp::Ordering;
+
+        fn assert_bits_eq(got: &[f64], want: &[f64], label: &str) {
+            assert_eq!(got.len(), want.len(), "{label}: length");
+            for (idx, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{label}: lane {idx}");
+            }
+        }
+
+        fn make_matrix(rows: usize, cols: usize) -> Vec<f64> {
+            (0..rows * cols)
+                .map(|i| (f64::from(i as u32 % 199) - 99.0) / 64.0)
+                .collect()
+        }
+
+        fn make_inputs(rows: usize, vectors: usize) -> Vec<f64> {
+            (0..rows * vectors)
+                .map(|i| (f64::from(i as u32 % 251) - 125.0) / 16.0)
+                .collect()
+        }
+
+        #[test]
+        fn single_vector_avx512_kernels_are_bit_identical() {
+            let Some(token) = X64V4Token::summon() else {
+                return;
+            };
+            for rows in [1usize, 3, 8, 13, 16, 24] {
+                for cols in (1..=25).chain([32usize]) {
+                    let matrix = make_matrix(rows, cols);
+                    let input = make_inputs(rows, 1);
+                    let mut want = vec![0.0; cols];
+                    transform_scalar(&matrix, cols, &input, &mut want);
+                    let mut got = vec![0.0; cols];
+                    transform_avx512(token, &matrix, cols, &input, &mut got);
+                    assert_bits_eq(&got, &want, &format!("single_avx512 {rows}x{cols}"));
+                    if cols == 8 {
+                        got.fill(0.0);
+                        transform_fixed_8_avx512(token, &matrix, &input, &mut got);
+                        assert_bits_eq(&got, &want, &format!("single_fixed8_avx512 {rows}x8"));
+                    } else if cols == 16 {
+                        got.fill(0.0);
+                        transform_fixed_16_avx512(token, &matrix, &input, &mut got);
+                        assert_bits_eq(&got, &want, &format!("single_fixed16_avx512 {rows}x16"));
+                    } else if cols == 24 {
+                        got.fill(0.0);
+                        transform_fixed_24_avx512(token, &matrix, &input, &mut got);
+                        assert_bits_eq(&got, &want, &format!("single_fixed24_avx512 {rows}x24"));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn batch_soa_avx512_kernels_are_bit_identical() {
+            let Some(token) = X64V4Token::summon() else {
+                return;
+            };
+            for vectors in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 129, 257] {
+                let m24 = make_matrix(24, 24);
+                let i24 = make_inputs(24, vectors);
+                let mut w24 = vec![0.0; 24 * vectors];
+                transform_batch_soa_scalar(&m24, 24, vectors, &i24, &mut w24);
+                let mut g24 = vec![0.0; 24 * vectors];
+                transform_batch_soa_fixed_24_block12_avx512(token, &m24, vectors, &i24, &mut g24);
+                assert_bits_eq(&g24, &w24, &format!("24x24 b12 v={vectors}"));
+                g24.fill(0.0);
+                transform_batch_soa_fixed_24_block24_avx512(token, &m24, vectors, &i24, &mut g24);
+                assert_bits_eq(&g24, &w24, &format!("24x24 b24 v={vectors}"));
+
+                for rows in [1usize, 8, 16, 24] {
+                    let m16 = make_matrix(rows, 16);
+                    let i16 = make_inputs(rows, vectors);
+                    let mut w16 = vec![0.0; 16 * vectors];
+                    transform_batch_soa_scalar(&m16, 16, vectors, &i16, &mut w16);
+                    let mut g16 = vec![0.0; 16 * vectors];
+                    transform_batch_soa_fixed_16_block8_avx512(
+                        token, &m16, rows, vectors, &i16, &mut g16,
+                    );
+                    assert_bits_eq(&g16, &w16, &format!("{rows}x16 b8 v={vectors}"));
+                    g16.fill(0.0);
+                    transform_batch_soa_fixed_16_block16_avx512(
+                        token, &m16, rows, vectors, &i16, &mut g16,
+                    );
+                    assert_bits_eq(&g16, &w16, &format!("{rows}x16 b16 v={vectors}"));
+
+                    let m8 = make_matrix(rows, 8);
+                    let mut w8 = vec![0.0; 8 * vectors];
+                    transform_batch_soa_scalar(&m8, 8, vectors, &i16, &mut w8);
+                    let mut g8 = vec![0.0; 8 * vectors];
+                    transform_batch_soa_fixed_8_block8_avx512(
+                        token, &m8, rows, vectors, &i16, &mut g8,
+                    );
+                    assert_bits_eq(&g8, &w8, &format!("{rows}x8 b8 v={vectors}"));
+                }
+            }
+            for (rows, cols) in [
+                (4usize, 1),
+                (4, 4),
+                (4, 5),
+                (8, 12),
+                (8, 13),
+                (12, 20),
+                (23, 24),
+            ] {
+                for vectors in [0usize, 1, 7, 8, 9, 17, 65] {
+                    let m = make_matrix(rows, cols);
+                    let inp = make_inputs(rows, vectors);
+                    let mut want = vec![0.0; cols * vectors];
+                    transform_batch_soa_scalar(&m, cols, vectors, &inp, &mut want);
+                    let mut got = vec![0.0; cols * vectors];
+                    transform_batch_soa_blocked_avx512(
+                        token, &m, rows, cols, vectors, &inp, &mut got,
+                    );
+                    assert_bits_eq(
+                        &got,
+                        &want,
+                        &format!("blocked_avx512 {rows}x{cols} v={vectors}"),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn resolved_backend_honors_v4_override_on_avx512_host() {
+            use super::super::backend;
+            use simdispatch::Backend;
+            if std::env::var("SIMD_BACKEND").as_deref() == Ok("v4")
+                && X64V4Token::summon().is_some()
+            {
+                assert_eq!(backend(), Backend::V4);
+            }
+        }
+
+        #[test]
+        fn avx512_kernels_agree_on_nan_inputs_up_to_payload() {
+            let Some(token) = X64V4Token::summon() else {
+                return;
+            };
+            let canonicalize = |values: &mut [f64]| {
+                for value in values.iter_mut() {
+                    if value.is_nan() {
+                        *value = f64::NAN;
+                    }
+                }
+            };
+            let matrix = make_matrix(24, 24);
+            let mut inputs = make_inputs(24, 65);
+            inputs[0] = f64::NAN;
+            inputs[64] = -f64::NAN;
+            inputs[24 * 64 + 23] = f64::NAN;
+            let mut want = vec![0.0; 24 * 65];
+            transform_batch_soa_scalar(&matrix, 24, 65, &inputs, &mut want);
+            let mut got = vec![0.0; 24 * 65];
+            transform_batch_soa_fixed_24_block24_avx512(token, &matrix, 65, &inputs, &mut got);
+            canonicalize(&mut want);
+            canonicalize(&mut got);
+            assert!(
+                got.iter()
+                    .zip(want.iter())
+                    .all(|(g, w)| g.total_cmp(w) == Ordering::Equal),
+                "avx512 block24 with NaN inputs"
+            );
         }
     }
 }

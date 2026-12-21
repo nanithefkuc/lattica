@@ -105,9 +105,12 @@ have run when a budget or range error returns.
   cache it; never call unrestricted `simdispatch::backend()` or add detection
   (`X3`, `K2`). Dispatched output is bit-identical to the portable reference:
   scalar row order, separate multiply and add, no FMA or reassociation (`K4`).
-- **Tiers:** `TIERS` is `v3 scalar`. `V3GfniCrypto` shares the V3 arm and is
-  covered by direct kernel tests; verify the resolved backend before claiming
-  ISA coverage (`K3`).
+- **Tiers:** `TIERS` is `v3 scalar`; opt-in feature `simd512` enables the
+  `v4` AVX-512 tier (`scripts/coverage.sh` sweeps `v4 v3 scalar` with
+  `--all-features` on AVX-512VL hosts and `v3 scalar` with
+  `--no-default-features --features simd,internals` elsewhere). `V3GfniCrypto`
+  shares the V3 arm and is covered by direct kernel tests; verify the resolved
+  backend before claiming ISA coverage (`K3`).
 - **Coverage (`U7`):** `COV_IGNORE` is empty; every library line counts.
 - **Unsafe:** library code forbids `unsafe`; only counting-allocator test
   adapters carry per-item allowances with `SINCE–THUS` proofs.

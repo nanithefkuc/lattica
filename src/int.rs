@@ -302,8 +302,77 @@ impl_int!(i32, i64, i128);
 /// `MIN / -1` quotient fails the same way through the checked division.
 #[inline]
 pub(crate) fn ff_update<T: Int>(a: T, b: T, c: T, d: T, den: T) -> Result<T, RangeError> {
-    let transient_bits = if T::WIDTH_BITS == 32 { 64 } else { 128 };
-    ff_update_at_width(a, b, c, d, den, transient_bits)
+    if T::WIDTH_BITS == 32 {
+        return ff_update_i32(a, b, c, d, den);
+    }
+    if let (Ok(a64), Ok(b64), Ok(c64), Ok(d64), Ok(den64)) = (
+        i64::try_from(a.widen()),
+        i64::try_from(b.widen()),
+        i64::try_from(c.widen()),
+        i64::try_from(d.widen()),
+        i64::try_from(den.widen()),
+    ) && den64 != 0
+        && let Some(product) = a64.checked_mul(b64)
+        && let Some(other) = c64.checked_mul(d64)
+        && let Some(numerator) = product.checked_sub(other)
+    {
+        if den64 == 1 {
+            return T::narrow(i128::from(numerator));
+        }
+        if let Some(remainder) = numerator.checked_rem(den64) {
+            if remainder != 0 {
+                return Err(RangeError::InexactDivision);
+            }
+            // A successful `checked_rem` rules out `(i64::MIN, -1)`, so
+            // division cannot overflow `i64`.
+            return T::narrow(i128::from(numerator / den64));
+        }
+    }
+    ff_update_at_width(a, b, c, d, den, 128)
+}
+
+/// Exact `i64`-transient body of [`ff_update`] for 32-bit coordinates.
+#[inline]
+fn ff_update_i32<T: Int>(a: T, b: T, c: T, d: T, den: T) -> Result<T, RangeError> {
+    // Widening an `i32` to `i64` is lossless, and `i32 * i32` always fits `i64`.
+    let a64 = i64::try_from(a.widen()).expect("i32 fits in i64");
+    let b64 = i64::try_from(b.widen()).expect("i32 fits in i64");
+    let c64 = i64::try_from(c.widen()).expect("i32 fits in i64");
+    let d64 = i64::try_from(d.widen()).expect("i32 fits in i64");
+    let den64 = i64::try_from(den.widen()).expect("i32 fits in i64");
+    let product = a64.checked_mul(b64).ok_or(RangeError::Overflow {
+        op: Op::Mul,
+        width_bits: 64,
+    })?;
+    let other = c64.checked_mul(d64).ok_or(RangeError::Overflow {
+        op: Op::Mul,
+        width_bits: 64,
+    })?;
+    let numerator = product.checked_sub(other).ok_or(RangeError::Overflow {
+        op: Op::Sub,
+        width_bits: 64,
+    })?;
+    if den64 == 0 {
+        return Err(RangeError::Overflow {
+            op: Op::Div,
+            width_bits: 64,
+        });
+    }
+    if den64 == 1 {
+        return T::narrow(i128::from(numerator));
+    }
+    let remainder = numerator.checked_rem(den64).ok_or(RangeError::Overflow {
+        op: Op::Div,
+        width_bits: 64,
+    })?;
+    if remainder != 0 {
+        return Err(RangeError::InexactDivision);
+    }
+    let quotient = numerator.checked_div(den64).ok_or(RangeError::Overflow {
+        op: Op::Div,
+        width_bits: 64,
+    })?;
+    T::narrow(i128::from(quotient))
 }
 
 /// The body of [`ff_update`] at an explicit transient width.
@@ -331,6 +400,9 @@ fn ff_update_at_width<T: Int>(
             op: Op::Div,
             width_bits: transient_bits,
         });
+    }
+    if den == 1 {
+        return T::narrow(numerator);
     }
     let remainder = numerator.checked_rem(den).ok_or(RangeError::Overflow {
         op: Op::Div,
@@ -412,14 +484,72 @@ fn transient_sub(a: i128, b: i128, transient_bits: u32) -> Result<i128, RangeErr
 /// # Ok::<(), lattica::RangeError>(())
 /// ```
 pub fn gcd<T: Int>(a: T, b: T) -> Result<T, RangeError> {
-    let mut a = a.try_abs()?;
-    let mut b = b.try_abs()?;
-    while !b.is_zero() {
-        let r = a.try_rem_trunc(b)?;
-        a = b;
-        b = r;
+    // Checked absolute values preserve the exact `Overflow` error on `T::MIN`
+    // and ensure both magnitudes fit in `0..=T::MAX`.
+    let abs_a = a.try_abs()?.widen().unsigned_abs();
+    let abs_b = b.try_abs()?.widen().unsigned_abs();
+    let result = if let (Ok(left), Ok(right)) = (u64::try_from(abs_a), u64::try_from(abs_b)) {
+        u128::from(binary_gcd_u64(left, right))
+    } else {
+        binary_gcd_u128(abs_a, abs_b)
+    };
+    let signed = i128::try_from(result).map_err(|_| RangeError::Overflow {
+        op: Op::Neg,
+        width_bits: 128,
+    })?;
+    T::narrow(signed)
+}
+
+/// Division-free binary gcd (Stein's algorithm) over `u64`.
+#[inline]
+pub(crate) fn binary_gcd_u64(mut x: u64, mut y: u64) -> u64 {
+    if x == 0 {
+        return y;
     }
-    Ok(a)
+    if y == 0 {
+        return x;
+    }
+    if x == 1 || y == 1 {
+        return 1;
+    }
+    let shift = (x | y).trailing_zeros();
+    x >>= x.trailing_zeros();
+    loop {
+        y >>= y.trailing_zeros();
+        if x > y {
+            core::mem::swap(&mut x, &mut y);
+        }
+        y -= x;
+        if y == 0 {
+            return x << shift;
+        }
+    }
+}
+
+/// Division-free binary gcd (Stein's algorithm) over `u128`.
+#[inline]
+pub(crate) fn binary_gcd_u128(mut x: u128, mut y: u128) -> u128 {
+    if x == 0 {
+        return y;
+    }
+    if y == 0 {
+        return x;
+    }
+    if x == 1 || y == 1 {
+        return 1;
+    }
+    let shift = (x | y).trailing_zeros();
+    x >>= x.trailing_zeros();
+    loop {
+        y >>= y.trailing_zeros();
+        if x > y {
+            core::mem::swap(&mut x, &mut y);
+        }
+        y -= x;
+        if y == 0 {
+            return x << shift;
+        }
+    }
 }
 
 /// Least common multiple, always non-negative.
@@ -727,5 +857,24 @@ mod tests {
                 width_bits: 128
             })
         );
+        // Binary gcd edge cases across u64 and u128 paths.
+        assert_eq!(super::binary_gcd_u64(0, 12), 12);
+        assert_eq!(super::binary_gcd_u64(12, 0), 12);
+        assert_eq!(super::binary_gcd_u64(1, 99), 1);
+        assert_eq!(super::binary_gcd_u64(48, 18), 6);
+        assert_eq!(super::binary_gcd_u128(0, 1u128 << 80), 1u128 << 80);
+        assert_eq!(super::binary_gcd_u128(1u128 << 80, 0), 1u128 << 80);
+        assert_eq!(super::binary_gcd_u128(1, 1u128 << 80), 1);
+        assert_eq!(
+            super::binary_gcd_u128(3 * (1u128 << 70), 5 * (1u128 << 70)),
+            1u128 << 70
+        );
+        assert_eq!(gcd(3 * (1i128 << 70), 5 * (1i128 << 70)), Ok(1i128 << 70));
+        // i32 fast path preserves inexact division and zero divisor errors.
+        assert_eq!(
+            ff_update(3i32, 3, 1, 1, 3),
+            Err(RangeError::InexactDivision)
+        );
+        assert_eq!(ff_update(5i32, 6, 1, 2, 1), Ok(28));
     }
 }
