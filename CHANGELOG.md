@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## [1.3.0] - 2026-12-21
+
 ### Added
 
 - Opt-in additive `simd512` feature enabling the x86-64 `v4` (AVX-512) dispatch tier via safe `#[archmage::attune]` kernels, keeping bit-identical output with no FMA. [#20](https://github.com/nanithefkuc/lattica/issues/20).
